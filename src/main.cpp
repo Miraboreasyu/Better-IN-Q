@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -254,12 +255,12 @@ DWORD WINAPI Worker(LPVOID)
     ::CreateDirectoryW(dir.c_str(), nullptr);
     LogInit(dir + L"BetterINQ.log");
     api::Init(g_module);
-    ::AddVectoredExceptionHandler(1, OnCrash);   // 崩溃时把出错地址写进日志
+    PVOID vehHandle = ::AddVectoredExceptionHandler(1, OnCrash);   // 崩溃时把出错地址写进日志
     hangdump::Init();                            // 现在就把 dbghelp 拿好，退出卡住时才有栈可看
 
-    // 配置按「Steam 账号 + 存档位」分开放：同一台电脑换账号、同一账号换存档都不串
+    // 配置按「Steam 账号 + 存档位」分开放：同一台电脑换账号、同一账号换存档都不串。
+    // 不在此处整文件复制旧配置，让下方 LoadSplit 执行原子拆分迁移，避免把 [Api]/[Hotkeys] 泄漏到 profile ini。
     profile::Init(dir);
-    profile::EnsureMigrated();                  // 老的单份 BetterINQ.ini 复制成当前档案的底子
     std::wstring basePath = profile::BasePath();    // 所有存档共用：面板设置/快捷键/语言/HDR
     std::wstring cfgPath = profile::ConfigPath();   // 本存档：套装和猫饭
     Log("profile: 共用配置 %s", inqimport::Narrow(basePath).c_str());
@@ -388,9 +389,10 @@ DWORD WINAPI Worker(LPVOID)
             // ImGui 后端放掉，别让游戏的析构去等我们，也别拖到 DLL_PROCESS_DETACH 那一刻。
             Log("worker: 游戏窗口已经销毁，提前收尾");
             g_exiting = true;      // 异常处理器从此闭嘴：退出路径上任何文件 IO 都可能把别人等死
-            // 线程栈诊断先挂上：万一我们自己的收尾卡住，6 秒 / 14 秒的 dump 照样能写出来
+            if (vehHandle) { ::RemoveVectoredExceptionHandler(vehHandle); vehHandle = nullptr; }
+            // 线程栈诊断先挂上：万一我们自己的收尾卡住，4 秒 / 8.5 秒的对比 dump 在 ForceQuit（10 秒）前完成
             // （诊断线程是独立线程，不依赖主循环，也不依赖我们的收尾是否跑完）。
-            hangdump::Arm(6000, 14000);
+            hangdump::Arm(4000, 8500);
             SetPanel(false);       // 面板要是还开着，先把四路输入过滤全放开，别带着拦截进退出流程
             api::Shutdown();
             overlay::ShutdownForExit();
@@ -506,6 +508,8 @@ DWORD WINAPI Worker(LPVOID)
         const bool resetKey = in.Fired(hk.resetOnly);
         const bool refillFired = in.Fired(hk.refill);
 
+        std::optional<Config> pendingExportCfg;
+        std::wstring pendingExportDir;
         {
             std::lock_guard<std::mutex> lk(g_mx);
             ui::Model& m = g_model;
@@ -514,24 +518,8 @@ DWORD WINAPI Worker(LPVOID)
 
             if (m.reqExportSettings) {
                 m.reqExportSettings = false;
-                std::string error;
-                const bool directoryReady = ::CreateDirectoryW(m.backupsDir.c_str(), nullptr) ||
-                                            ::GetLastError() == ERROR_ALREADY_EXISTS;
-                SYSTEMTIME time{};
-                ::GetLocalTime(&time);
-                wchar_t name[96]{};
-                ::swprintf_s(name, L"BetterINQ-%04u%02u%02u-%02u%02u%02u-%03u-%llu.biq",
-                             time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
-                             time.wSecond, time.wMilliseconds, (unsigned long long)::GetTickCount64());
-                const std::wstring destination = m.backupsDir + name;
-                if (directoryReady && settings_transfer::ExportFile(settings_transfer::CurrentStorage(), g_cfg, destination, error))
-                    Chat(i18n::Fmt(i18n::Tr("Better-IN-Q：设置已导出：%s", "Better-IN-Q: settings exported: %s",
-                                           "Better-IN-Q：設定を書き出しました：%s"), inqimport::Narrow(destination).c_str()));
-                else {
-                    if (!directoryReady) error = "cannot create backups directory";
-                    Chat(i18n::Fmt(i18n::Tr("Better-IN-Q：导出失败：%s", "Better-IN-Q: export failed: %s",
-                                           "Better-IN-Q：書き出し失敗：%s"), error.c_str()));
-                }
+                pendingExportCfg = g_cfg;
+                pendingExportDir = m.backupsDir;
             }
             if (m.reqImportSettings) {
                 m.reqImportSettings = false;
@@ -592,7 +580,12 @@ DWORD WINAPI Worker(LPVOID)
             const int actualSlot = slotKnown ? int(gameSlot)+1 : 0;
             const int settledSlot = slotTracker.Observe(actualSlot, saveBase, now);
             if (actualSlot && (actualSlot != profile::Slot() ||
-                (linkedSaveBase && linkedSaveBase != saveBase))) characterLinked=false;
+                (linkedSaveBase && linkedSaveBase != saveBase))) {
+                characterLinked = false;
+                palicoRestorePending = false; palicoRestoreRetry = 0;
+                if (palico::EndCharacterSession())
+                    Log("palico: character slot/save changed; old snapshot discarded");
+            }
             if (settledSlot) {
                 m.slot=actualSlot;
                 if (actualSlot != profile::Slot() && now >= profileRetryAt) {
@@ -603,7 +596,9 @@ DWORD WINAPI Worker(LPVOID)
                     next.ClearLoadouts();
                     std::string slotError;
                     const auto target=profile::PathForSlot(actualSlot);
-                    if (SaveSplit(basePath,cfgPath,g_cfg) && LoadSplit(basePath,target,next,slotError)) {
+                    const bool savedPrev = SaveSplit(basePath,cfgPath,g_cfg);
+                    if (!savedPrev) slotError = "failed to save current profile before switching";
+                    if (savedPrev && LoadSplit(basePath,target,next,slotError)) {
                         profile::SetSlot(actualSlot);
                         cfgPath=target;
                         g_cfg=std::move(next);
@@ -662,7 +657,7 @@ DWORD WINAPI Worker(LPVOID)
             const runtime::HotkeyActions actions = runtime::GateHotkeys(runtimeMode, false,
                                                                        sceneActions && restartKey,
                                                                        sceneActions && resetKey);
-            auto requestRestart = [&](const Config& runCfg) {
+            auto requestRestart = [&](const Config& runCfg) -> bool {
                 const auto* set = runCfg.FindSetById(runCfg.activeSet);
                 // No prompt: the panel already shows these values and the restart
                 // hotkey must stay usable with a gamepad.
@@ -677,15 +672,16 @@ DWORD WINAPI Worker(LPVOID)
                     } else {
                         std::string captureError;
                         if (!palico::CaptureOriginal(captureError)) {
-                            Chat(std::string("Better-IN-Q: Palico: ") + captureError); return;
+                            Chat(std::string("Better-IN-Q: Palico: ") + captureError); return false;
                         }
                         const palico::Options options{set->palicoDeploy, set->palicoLevel, set->palicoGadget,
                                                      set->palicoGadgetLevel, set->palicoLoadout};
                         const auto result = palico::Apply(options, std::filesystem::path(m.backupsDir) / L"palico");
-                        if (!result.ok) { Chat(std::string("Better-IN-Q: Palico: ") + result.error); return; }
+                        if (!result.ok) { Chat(std::string("Better-IN-Q: Palico: ") + result.error); return false; }
                     }
                 }
                 inq::RequestRestart(runCfg);
+                return true;
             };
             auto palicoRestore = [&]() -> bool {
                 std::string restoreError;
@@ -724,14 +720,30 @@ DWORD WINAPI Worker(LPVOID)
 
             for (const auto& cmd : api::TakePendingCommands()) {
                 std::int32_t res = BETTERINQ_OK;
-                if (cmd.kind != api::CommandKind::CancelPending && runtimeMode != runtime::Mode::Active) {
+                if (!api::IsSessionActive(cmd.session)) {
+                    res = api::Enabled() ? BETTERINQ_ERR_INVALID_SESSION : BETTERINQ_ERR_DISABLED;
+                } else if (cmd.kind != api::CommandKind::CancelPending && runtimeMode != runtime::Mode::Active) {
                     res = BETTERINQ_ERR_DORMANT;
                 } else if (!inq::Ready()) {
                     res = BETTERINQ_ERR_NOT_READY;
                 } else {
+                    constexpr std::uint32_t kKnownPatchMask =
+                        BETTERINQ_PATCH_ACTIVE_SET | BETTERINQ_PATCH_QUEST_ID | BETTERINQ_PATCH_FOOD |
+                        BETTERINQ_PATCH_RESET | BETTERINQ_PATCH_ACCEPT_ONLY | BETTERINQ_PATCH_WYVERN;
+                    constexpr std::uint32_t kKnownRestartFlags =
+                        BETTERINQ_RESTART_OVERRIDE_QUEST | BETTERINQ_RESTART_OVERRIDE_SET |
+                        BETTERINQ_RESTART_OVERRIDE_RESET | BETTERINQ_RESTART_OVERRIDE_ACCEPT_ONLY |
+                        BETTERINQ_RESTART_OVERRIDE_WYVERN;
+                    constexpr std::uint32_t kKnownLoadoutFlags =
+                        BETTERINQ_LOADOUT_ALLOW_IN_QUEST | BETTERINQ_LOADOUT_ITEM_IS_STORE |
+                        BETTERINQ_LOADOUT_LINK_RADIAL | BETTERINQ_LOADOUT_SET_LINK_RADIAL;
                     switch (cmd.kind) {
                     case api::CommandKind::PatchSessionConfig: {
                         const auto& p = cmd.patch;
+                        if ((p.fieldMask & ~kKnownPatchMask) != 0U) {
+                            res = BETTERINQ_ERR_INVALID_ARG;
+                            break;
+                        }
                         if ((p.fieldMask & BETTERINQ_PATCH_ACTIVE_SET) &&
                             p.activeSet != -1 && !g_cfg.FindSetById(p.activeSet)) {
                             res = BETTERINQ_ERR_NOT_FOUND;
@@ -798,6 +810,10 @@ DWORD WINAPI Worker(LPVOID)
                         Config runCfg = effectiveCfg();
                         if (cmd.hasRestartParams) {
                             const auto& rp = cmd.restart;
+                            if ((rp.flags & ~kKnownRestartFlags) != 0U) {
+                                res = BETTERINQ_ERR_INVALID_ARG;
+                                break;
+                            }
                             if (rp.flags & BETTERINQ_RESTART_OVERRIDE_SET) {
                                 if (rp.setId != -1 && !runCfg.FindSetById(rp.setId)) {
                                     res = BETTERINQ_ERR_NOT_FOUND;
@@ -823,7 +839,9 @@ DWORD WINAPI Worker(LPVOID)
                             }
                         }
                         Log("api: restart requested");
-                        requestRestart(runCfg);
+                        if (!requestRestart(runCfg)) {
+                            res = BETTERINQ_ERR_IO_FAILED;
+                        }
                         break;
                     }
                     case api::CommandKind::RequestResetOnly:
@@ -853,8 +871,13 @@ DWORD WINAPI Worker(LPVOID)
                             break;
                         }
                         const auto& lp = cmd.loadout;
-                        if (lp.equip < 0 || lp.equip > 224 || lp.item < 0 || lp.item > 80) {
+                        if ((lp.flags & ~kKnownLoadoutFlags) != 0U ||
+                            lp.equip < 0 || lp.equip > 224 || lp.item < 0 || lp.item > 80 || lp.food < -1) {
                             res = BETTERINQ_ERR_INVALID_ARG;
+                            break;
+                        }
+                        if (lp.food > 0 && !g_cfg.foods.count(lp.food)) {
+                            res = BETTERINQ_ERR_NOT_FOUND;
                             break;
                         }
                         int itemDisplay = lp.item;
@@ -919,7 +942,11 @@ DWORD WINAPI Worker(LPVOID)
                     inq::CancelPending(); // 导入替换套装后，旧编号的待办不能继续提交。
                     // 原版存的是名字，我们存编号：趁现在游戏里的名单还在，换过来
                     const int lostNames = inq::NormalizeEquipItemNumbers(g_cfg);
-                    // 导入把套装/猫饭整个换掉、编号重新发，生效值要跟着重算
+                    // 导入把套装/猫饭整个换掉、编号重新发，生效值/外部会话覆盖/语言/UI 视图要同步刷新
+                    extOverrides.Clear();
+                    lastUiBaseline = g_cfg;
+                    i18n::Set(i18n::FromString(g_cfg.language));
+                    m.reqResetView = true;
                     publishOptions(true);
                     if (!SaveSplit(basePath, cfgPath, g_cfg)) Log("config: 存盘失败");
                     Log("import: %d 个全套（%s）", n, inotes.c_str());
@@ -1022,15 +1049,37 @@ DWORD WINAPI Worker(LPVOID)
                 ++tickN;
                 m.status = LastChat(6000);
             }
-            api::PublishSnapshot(g_model.ready,
-                                 runtimeMode == runtime::Mode::Active,
-                                 characterLinked,
-                                 startupGate.StartupReady(),
-                                 m.slot,
-                                 inq::QueryLiveContext(),
-                                 effectiveCfg(),
-                                 extOverrides.Any(),
-                                 itemStoreToDisplay);
+            if (api::Enabled()) {
+                api::PublishSnapshot(g_model.ready,
+                                     runtimeMode == runtime::Mode::Active,
+                                     characterLinked,
+                                     startupGate.StartupReady(),
+                                     m.slot,
+                                     inq::QueryLiveContext(),
+                                     effectiveCfg(),
+                                     extOverrides.Any(),
+                                     itemStoreToDisplay);
+            }
+        }
+        if (pendingExportCfg.has_value()) {
+            std::string error;
+            const bool directoryReady = ::CreateDirectoryW(pendingExportDir.c_str(), nullptr) ||
+                                        ::GetLastError() == ERROR_ALREADY_EXISTS;
+            SYSTEMTIME time{};
+            ::GetLocalTime(&time);
+            wchar_t name[96]{};
+            ::swprintf_s(name, L"BetterINQ-%04u%02u%02u-%02u%02u%02u-%03u-%llu.biq",
+                         time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
+                         time.wSecond, time.wMilliseconds, (unsigned long long)::GetTickCount64());
+            const std::wstring destination = pendingExportDir + name;
+            if (directoryReady && settings_transfer::ExportFile(settings_transfer::CurrentStorage(), *pendingExportCfg, destination, error))
+                Chat(i18n::Fmt(i18n::Tr("Better-IN-Q：设置已导出：%s", "Better-IN-Q: settings exported: %s",
+                                       "Better-IN-Q：設定を書き出しました：%s"), inqimport::Narrow(destination).c_str()));
+            else {
+                if (!directoryReady) error = "cannot create backups directory";
+                Chat(i18n::Fmt(i18n::Tr("Better-IN-Q：导出失败：%s", "Better-IN-Q: export failed: %s",
+                                       "Better-IN-Q：書き出し失敗：%s"), error.c_str()));
+            }
         }
         FlushChat();
         ::Sleep(16);
@@ -1066,7 +1115,14 @@ LONG WINAPI OnCrash(EXCEPTION_POINTERS* info)
     if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     if (!crashfilter::Recordable(code)) return EXCEPTION_CONTINUE_SEARCH;
-    if (g_inCrash.exchange(1)) return EXCEPTION_CONTINUE_SEARCH;   // 已经在记了/记录过程本身出错
+    thread_local bool inThisThread = false;
+    if (inThisThread) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_inCrash.fetch_add(1) >= 4) return EXCEPTION_CONTINUE_SEARCH;
+    struct Guard {
+        bool& f;
+        explicit Guard(bool& v) : f(v) { f = true; }
+        ~Guard() { f = false; }
+    } threadGuard(inThisThread);
     void* addr = info->ExceptionRecord->ExceptionAddress;
     wchar_t path[MAX_PATH] = L"?";
     HMODULE mod = nullptr;
@@ -1111,6 +1167,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (t) ::CloseHandle(t);
     } else if (reason == DLL_PROCESS_DETACH) {
         ::InterlockedExchange(&g_stop, 1);
+        api::MarkProcessDetach();
         // 进程退出阶段一律不干活：不写日志（CreateFile 可能被别的线程的 loader lock 挡住）、
         // 不碰 D3D、不还原窗口过程。正常收尾已经在窗口销毁时做完了（见 Worker）。
         // 这里只把崩溃记录关掉，免得退出时的异常风暴把日志拖住。

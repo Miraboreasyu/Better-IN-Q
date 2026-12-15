@@ -48,22 +48,24 @@ struct BcryptApi {
 };
 
 BcryptApi g_bcrypt{};
+std::once_flag g_bcryptOnce;
 
 bool EnsureBcryptLoaded()
 {
-    if (g_bcrypt.attempted) return g_bcrypt.ready;
-    g_bcrypt.attempted = true;
-    HMODULE mod = ::LoadLibraryW(L"bcrypt.dll");
-    if (!mod) return false;
-    g_bcrypt.openAlg     = reinterpret_cast<FnBCryptOpenAlgorithmProvider>(::GetProcAddress(mod, "BCryptOpenAlgorithmProvider"));
-    g_bcrypt.closeAlg    = reinterpret_cast<FnBCryptCloseAlgorithmProvider>(::GetProcAddress(mod, "BCryptCloseAlgorithmProvider"));
-    g_bcrypt.createHash  = reinterpret_cast<FnBCryptCreateHash>(::GetProcAddress(mod, "BCryptCreateHash"));
-    g_bcrypt.hashData    = reinterpret_cast<FnBCryptHashData>(::GetProcAddress(mod, "BCryptHashData"));
-    g_bcrypt.finishHash  = reinterpret_cast<FnBCryptFinishHash>(::GetProcAddress(mod, "BCryptFinishHash"));
-    g_bcrypt.destroyHash = reinterpret_cast<FnBCryptDestroyHash>(::GetProcAddress(mod, "BCryptDestroyHash"));
-    g_bcrypt.genRandom   = reinterpret_cast<FnBCryptGenRandom>(::GetProcAddress(mod, "BCryptGenRandom"));
-    g_bcrypt.ready = g_bcrypt.openAlg && g_bcrypt.closeAlg && g_bcrypt.createHash &&
-                     g_bcrypt.hashData && g_bcrypt.finishHash && g_bcrypt.destroyHash;
+    std::call_once(g_bcryptOnce, [] {
+        g_bcrypt.attempted = true;
+        HMODULE mod = ::LoadLibraryW(L"bcrypt.dll");
+        if (!mod) return;
+        g_bcrypt.openAlg     = reinterpret_cast<FnBCryptOpenAlgorithmProvider>(::GetProcAddress(mod, "BCryptOpenAlgorithmProvider"));
+        g_bcrypt.closeAlg    = reinterpret_cast<FnBCryptCloseAlgorithmProvider>(::GetProcAddress(mod, "BCryptCloseAlgorithmProvider"));
+        g_bcrypt.createHash  = reinterpret_cast<FnBCryptCreateHash>(::GetProcAddress(mod, "BCryptCreateHash"));
+        g_bcrypt.hashData    = reinterpret_cast<FnBCryptHashData>(::GetProcAddress(mod, "BCryptHashData"));
+        g_bcrypt.finishHash  = reinterpret_cast<FnBCryptFinishHash>(::GetProcAddress(mod, "BCryptFinishHash"));
+        g_bcrypt.destroyHash = reinterpret_cast<FnBCryptDestroyHash>(::GetProcAddress(mod, "BCryptDestroyHash"));
+        g_bcrypt.genRandom   = reinterpret_cast<FnBCryptGenRandom>(::GetProcAddress(mod, "BCryptGenRandom"));
+        g_bcrypt.ready = g_bcrypt.openAlg && g_bcrypt.closeAlg && g_bcrypt.createHash &&
+                         g_bcrypt.hashData && g_bcrypt.finishHash && g_bcrypt.destroyHash;
+    });
     return g_bcrypt.ready;
 }
 
@@ -162,11 +164,33 @@ constexpr std::uint32_t kRateLimitMaxControlsPerSec = 20U;
 
 std::mutex                  g_sessionMx;
 HMODULE                     g_selfModule = nullptr;
+bool                        g_selfPinned = false;
 bool                        g_apiEnabled = false;
+std::atomic<bool>           g_apiEnabledAtomic{false};
+std::atomic<bool>           g_shuttingDown{false};
+std::atomic<int>            g_inflightCalls{0};
 std::string                 g_whitelistSpec;
 SessionSlot                 g_sessions[kMaxSessions]{};
 std::vector<HashCacheEntry> g_hashCache;
 std::atomic<std::uint64_t>  g_rngCounter{1ULL};
+
+class ApiCallGuard {
+public:
+    ApiCallGuard() noexcept
+    {
+        if (g_shuttingDown.load(std::memory_order_seq_cst)) return;
+        g_inflightCalls.fetch_add(1, std::memory_order_seq_cst);
+        if (!g_shuttingDown.load(std::memory_order_seq_cst)) ok_ = true;
+        else g_inflightCalls.fetch_sub(1, std::memory_order_seq_cst);
+    }
+    ~ApiCallGuard() noexcept
+    {
+        if (ok_) g_inflightCalls.fetch_sub(1, std::memory_order_seq_cst);
+    }
+    explicit operator bool() const noexcept { return ok_; }
+private:
+    bool ok_ = false;
+};
 
 struct PublishedState {
     BetterINQ_Status            status{};
@@ -290,15 +314,29 @@ std::string SanitizeTag(const char* tag)
 template <std::size_t N>
 void CopyTrunc(char (&dst)[N], const std::string& src) noexcept
 {
-    const std::size_t n = (src.size() < N - 1U) ? src.size() : (N - 1U);
-    if (n > 0) std::memcpy(dst, src.data(), n);
+    std::size_t n = (src.size() < N - 1U) ? src.size() : (N - 1U);
+    // Avoid slicing mid-codepoint on multi-byte UTF-8 sequences.
+    if (n < src.size() && n > 0U) {
+        while (n > 0U && (static_cast<unsigned char>(src[n]) & 0xC0U) == 0x80U) {
+            --n;
+        }
+    }
+    if (n > 0U) std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
+}
+
+bool CallerMatchesSlotPath(HMODULE callerMod, const std::wstring& expectedPath)
+{
+    if (expectedPath.empty()) return true;
+    const std::wstring cur = ModulePathOf(callerMod);
+    return !cur.empty() && ::_wcsicmp(cur.c_str(), expectedPath.c_str()) == 0;
 }
 
 std::int32_t ValidateSessionLocked(BetterINQ_Session session,
                                    HMODULE callerMod,
                                    bool isControl,
-                                   SessionSlot** outSlot)
+                                   SessionSlot** outSlot,
+                                   bool chargeRate = true)
 {
     if (outSlot) *outSlot = nullptr;
     if (!session || !callerMod) return BETTERINQ_ERR_INVALID_SESSION;
@@ -307,7 +345,9 @@ std::int32_t ValidateSessionLocked(BetterINQ_Session session,
     const ULONGLONG now = ::GetTickCount64();
     for (auto& s : g_sessions) {
         if (!s.active || s.token != session) continue;
-        if (s.callerMod != callerMod) return BETTERINQ_ERR_INVALID_SESSION;
+        if (s.callerMod != callerMod || !CallerMatchesSlotPath(callerMod, s.fullPath)) {
+            return BETTERINQ_ERR_INVALID_SESSION;
+        }
         s.lastUsedTick = now;
         if (isControl) {
             if (now - s.rateWindowStart >= 1000ULL) {
@@ -317,7 +357,7 @@ std::int32_t ValidateSessionLocked(BetterINQ_Session session,
             if (s.rateCount >= kRateLimitMaxControlsPerSec) {
                 return BETTERINQ_ERR_RATE_LIMITED;
             }
-            ++s.rateCount;
+            if (chargeRate) ++s.rateCount;
         }
         if (outSlot) *outSlot = &s;
         return BETTERINQ_OK;
@@ -330,21 +370,24 @@ std::int32_t EnqueueCommand(BetterINQ_Session session,
                             PendingCommand cmd,
                             std::uint64_t* outRequestId)
 {
+    ApiCallGuard guard;
+    if (!guard) return BETTERINQ_ERR_DISABLED;
     if (!outRequestId) return BETTERINQ_ERR_INVALID_ARG;
     *outRequestId = 0;
 
     const HMODULE callerMod = ModuleFromReturnAddress(returnAddress);
-    {
-        std::lock_guard<std::mutex> lk(g_sessionMx);
-        SessionSlot* slot = nullptr;
-        const std::int32_t vr = ValidateSessionLocked(session, callerMod, true, &slot);
-        if (vr != BETTERINQ_OK) return vr;
-    }
+    // Lock order: g_sessionMx -> g_cmdMx (eliminates TOCTOU revoke race and
+    // ensures queue-full rejections do not consume rate-limit quota).
+    std::lock_guard<std::mutex> lk(g_sessionMx);
+    SessionSlot* slot = nullptr;
+    const std::int32_t vr = ValidateSessionLocked(session, callerMod, true, &slot, false);
+    if (vr != BETTERINQ_OK) return vr;
 
     std::lock_guard<std::mutex> clk(g_cmdMx);
     if (g_cmdQueue.size() >= kMaxPendingCommands) {
         return BETTERINQ_ERR_QUEUE_FULL;
     }
+    ++slot->rateCount;
     const std::uint64_t reqId = g_nextReqId++;
     cmd.requestId = reqId;
     cmd.session = session;
@@ -362,15 +405,18 @@ std::int32_t EnqueueCommand(BetterINQ_Session session,
 
 // ---- ApiV1 thunks (all __declspec(noinline) so _ReturnAddress() identifies the external caller) ----
 
-__declspec(noinline) int32_t Api_Release(BetterINQ_Session session)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_Release(BetterINQ_Session session)
 {
+    ApiCallGuard guard;
+    if (!guard) return BETTERINQ_ERR_DISABLED;
     const HMODULE callerMod = ModuleFromReturnAddress(_ReturnAddress());
     if (!session || !callerMod) return BETTERINQ_ERR_INVALID_SESSION;
 
     std::lock_guard<std::mutex> lk(g_sessionMx);
     for (auto& s : g_sessions) {
         if (s.active && s.token == session) {
-            if (s.callerMod != callerMod) return BETTERINQ_ERR_INVALID_SESSION;
+            if (s.callerMod != callerMod || !CallerMatchesSlotPath(callerMod, s.fullPath))
+                return BETTERINQ_ERR_INVALID_SESSION;
             Log("api: session released 0x%llX file=\"%s\"",
                 static_cast<unsigned long long>(session), s.fileName.c_str());
             s = SessionSlot{};
@@ -380,8 +426,10 @@ __declspec(noinline) int32_t Api_Release(BetterINQ_Session session)
     return BETTERINQ_ERR_INVALID_SESSION;
 }
 
-__declspec(noinline) int32_t Api_GetStatus(BetterINQ_Session session, BetterINQ_Status* outStatus)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_GetStatus(BetterINQ_Session session, BetterINQ_Status* outStatus)
 {
+    ApiCallGuard guard;
+    if (!guard) return BETTERINQ_ERR_DISABLED;
     if (!outStatus || (outStatus->structSize != 0U && outStatus->structSize != sizeof(BetterINQ_Status))) {
         return BETTERINQ_ERR_INVALID_ARG;
     }
@@ -398,11 +446,13 @@ __declspec(noinline) int32_t Api_GetStatus(BetterINQ_Session session, BetterINQ_
     return BETTERINQ_OK;
 }
 
-__declspec(noinline) int32_t Api_ListSets(BetterINQ_Session session,
-                                          BetterINQ_SetInfo* outSets,
-                                          uint32_t capacity,
-                                          uint32_t* outCount)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_ListSets(BetterINQ_Session session,
+                                                         BetterINQ_SetInfo* outSets,
+                                                         uint32_t capacity,
+                                                         uint32_t* outCount)
 {
+    ApiCallGuard guard;
+    if (!guard) return BETTERINQ_ERR_DISABLED;
     if (!outCount) return BETTERINQ_ERR_INVALID_ARG;
     *outCount = 0;
     if (capacity > 0U && !outSets) return BETTERINQ_ERR_INVALID_ARG;
@@ -423,11 +473,13 @@ __declspec(noinline) int32_t Api_ListSets(BetterINQ_Session session,
     return BETTERINQ_OK;
 }
 
-__declspec(noinline) int32_t Api_ListFoods(BetterINQ_Session session,
-                                           BetterINQ_FoodInfo* outFoods,
-                                           uint32_t capacity,
-                                           uint32_t* outCount)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_ListFoods(BetterINQ_Session session,
+                                                          BetterINQ_FoodInfo* outFoods,
+                                                          uint32_t capacity,
+                                                          uint32_t* outCount)
 {
+    ApiCallGuard guard;
+    if (!guard) return BETTERINQ_ERR_DISABLED;
     if (!outCount) return BETTERINQ_ERR_INVALID_ARG;
     *outCount = 0;
     if (capacity > 0U && !outFoods) return BETTERINQ_ERR_INVALID_ARG;
@@ -448,10 +500,12 @@ __declspec(noinline) int32_t Api_ListFoods(BetterINQ_Session session,
     return BETTERINQ_OK;
 }
 
-__declspec(noinline) int32_t Api_ResolveItemStore(BetterINQ_Session session,
-                                                  int32_t store,
-                                                  int32_t* outDisplay)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_ResolveItemStore(BetterINQ_Session session,
+                                                                 int32_t store,
+                                                                 int32_t* outDisplay)
 {
+    ApiCallGuard guard;
+    if (!guard) return BETTERINQ_ERR_DISABLED;
     if (!outDisplay) return BETTERINQ_ERR_INVALID_ARG;
     *outDisplay = 0;
     if (store < 1 || store > 80) return BETTERINQ_ERR_INVALID_ARG;
@@ -471,10 +525,12 @@ __declspec(noinline) int32_t Api_ResolveItemStore(BetterINQ_Session session,
     return BETTERINQ_OK;
 }
 
-__declspec(noinline) int32_t Api_GetCommandStatus(BetterINQ_Session session,
-                                                  uint64_t requestId,
-                                                  BetterINQ_CommandStatus* outStatus)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_GetCommandStatus(BetterINQ_Session session,
+                                                                 uint64_t requestId,
+                                                                 BetterINQ_CommandStatus* outStatus)
 {
+    ApiCallGuard guard;
+    if (!guard) return BETTERINQ_ERR_DISABLED;
     if (!outStatus || (outStatus->structSize != 0U && outStatus->structSize != sizeof(BetterINQ_CommandStatus))) {
         return BETTERINQ_ERR_INVALID_ARG;
     }
@@ -501,9 +557,9 @@ __declspec(noinline) int32_t Api_GetCommandStatus(BetterINQ_Session session,
     return BETTERINQ_ERR_NOT_FOUND;
 }
 
-__declspec(noinline) int32_t Api_PatchSessionConfig(BetterINQ_Session session,
-                                                    const BetterINQ_ConfigPatch* patch,
-                                                    uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_PatchSessionConfig(BetterINQ_Session session,
+                                                                   const BetterINQ_ConfigPatch* patch,
+                                                                   uint64_t* outRequestId)
 {
     if (!patch || patch->structSize != sizeof(BetterINQ_ConfigPatch)) return BETTERINQ_ERR_INVALID_ARG;
     PendingCommand cmd{};
@@ -512,25 +568,25 @@ __declspec(noinline) int32_t Api_PatchSessionConfig(BetterINQ_Session session,
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_ResetSessionOverrides(BetterINQ_Session session,
-                                                       uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_ResetSessionOverrides(BetterINQ_Session session,
+                                                                      uint64_t* outRequestId)
 {
     PendingCommand cmd{};
     cmd.kind = CommandKind::ResetSessionOverrides;
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_PersistConfig(BetterINQ_Session session,
-                                               uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_PersistConfig(BetterINQ_Session session,
+                                                              uint64_t* outRequestId)
 {
     PendingCommand cmd{};
     cmd.kind = CommandKind::PersistConfig;
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_RequestRestart(BetterINQ_Session session,
-                                                const BetterINQ_RestartParams* paramsOrNull,
-                                                uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_RequestRestart(BetterINQ_Session session,
+                                                               const BetterINQ_RestartParams* paramsOrNull,
+                                                               uint64_t* outRequestId)
 {
     PendingCommand cmd{};
     cmd.kind = CommandKind::RequestRestart;
@@ -542,25 +598,25 @@ __declspec(noinline) int32_t Api_RequestRestart(BetterINQ_Session session,
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_RequestResetOnly(BetterINQ_Session session,
-                                                  uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_RequestResetOnly(BetterINQ_Session session,
+                                                                 uint64_t* outRequestId)
 {
     PendingCommand cmd{};
     cmd.kind = CommandKind::RequestResetOnly;
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_RequestApplyActiveSet(BetterINQ_Session session,
-                                                       uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_RequestApplyActiveSet(BetterINQ_Session session,
+                                                                      uint64_t* outRequestId)
 {
     PendingCommand cmd{};
     cmd.kind = CommandKind::RequestApplyActiveSet;
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_RequestApplyLoadout(BetterINQ_Session session,
-                                                     const BetterINQ_LoadoutParams* params,
-                                                     uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_RequestApplyLoadout(BetterINQ_Session session,
+                                                                    const BetterINQ_LoadoutParams* params,
+                                                                    uint64_t* outRequestId)
 {
     if (!params || params->structSize != sizeof(BetterINQ_LoadoutParams)) return BETTERINQ_ERR_INVALID_ARG;
     PendingCommand cmd{};
@@ -569,9 +625,9 @@ __declspec(noinline) int32_t Api_RequestApplyLoadout(BetterINQ_Session session,
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_RequestQueueSet(BetterINQ_Session session,
-                                                 int32_t setId,
-                                                 uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_RequestQueueSet(BetterINQ_Session session,
+                                                                int32_t setId,
+                                                                uint64_t* outRequestId)
 {
     if (setId <= 0) return BETTERINQ_ERR_INVALID_ARG;
     PendingCommand cmd{};
@@ -580,16 +636,16 @@ __declspec(noinline) int32_t Api_RequestQueueSet(BetterINQ_Session session,
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_RequestPouchRefill(BetterINQ_Session session,
-                                                    uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_RequestPouchRefill(BetterINQ_Session session,
+                                                                   uint64_t* outRequestId)
 {
     PendingCommand cmd{};
     cmd.kind = CommandKind::RequestPouchRefill;
     return EnqueueCommand(session, _ReturnAddress(), std::move(cmd), outRequestId);
 }
 
-__declspec(noinline) int32_t Api_CancelPending(BetterINQ_Session session,
-                                               uint64_t* outRequestId)
+__declspec(noinline) int32_t BETTERINQ_CALL Api_CancelPending(BetterINQ_Session session,
+                                                              uint64_t* outRequestId)
 {
     PendingCommand cmd{};
     cmd.kind = CommandKind::CancelPending;
@@ -625,11 +681,14 @@ std::int32_t AcquireInternal(HMODULE callerMod,
                              BetterINQ_Session* outSession,
                              BetterINQ_ApiV1* outApi)
 {
+    ApiCallGuard guard;
+    if (!guard) return BETTERINQ_ERR_DISABLED;
     if (!outSession || !outApi) return BETTERINQ_ERR_INVALID_ARG;
     *outSession = 0;
-    std::memset(outApi, 0, sizeof(*outApi));
-
+    // Validate version and structSize BEFORE zeroing caller's buffer.
     if (apiVersion != BETTERINQ_API_VERSION_1) return BETTERINQ_ERR_BAD_VERSION;
+    if (outApi->structSize != 0U && outApi->structSize != sizeof(*outApi)) return BETTERINQ_ERR_INVALID_ARG;
+    std::memset(outApi, 0, sizeof(*outApi));
     if (!callerMod || fullPath.empty()) return BETTERINQ_ERR_INVALID_ARG;
 
     const std::string tag = SanitizeTag(callerTag);
@@ -698,6 +757,13 @@ std::int32_t AcquireInternal(HMODULE callerMod,
     slot.rateWindowStart = now;
     slot.rateCount       = 0;
 
+    if (g_selfModule && !g_selfPinned) {
+        HMODULE pinned = nullptr;
+        if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                 reinterpret_cast<LPCWSTR>(&AcquireInternal), &pinned) && pinned == g_selfModule) {
+            g_selfPinned = true;
+        }
+    }
     *outSession = token;
     FillApiTableV1(outApi);
     Log("api: acquire OK session=0x%llX rule=\"%s\" tag=\"%s\" file=\"%s\" sha256=%s path=\"%s\"",
@@ -827,12 +893,41 @@ bool MatchWhitelist(const std::string& whitelistSpec,
 
 void Init(HMODULE selfModule)
 {
+    g_shuttingDown.store(false, std::memory_order_seq_cst);
     std::lock_guard<std::mutex> lk(g_sessionMx);
     g_selfModule = selfModule;
 }
 
+void MarkProcessDetach() noexcept
+{
+    g_shuttingDown.store(true, std::memory_order_seq_cst);
+    g_apiEnabledAtomic.store(false, std::memory_order_release);
+}
+
+bool Enabled() noexcept
+{
+    return !g_shuttingDown.load(std::memory_order_acquire) &&
+           g_apiEnabledAtomic.load(std::memory_order_acquire);
+}
+
+bool IsSessionActive(BetterINQ_Session session)
+{
+    if (!session || g_shuttingDown.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(g_sessionMx);
+    if (!g_apiEnabled) return false;
+    for (const auto& s : g_sessions) {
+        if (s.active && s.token == session) return true;
+    }
+    return false;
+}
+
 void Shutdown()
 {
+    g_shuttingDown.store(true, std::memory_order_seq_cst);
+    g_apiEnabledAtomic.store(false, std::memory_order_release);
+    for (int i = 0; i < 200 && g_inflightCalls.load(std::memory_order_seq_cst) > 0; ++i) {
+        ::Sleep(1);
+    }
     {
         std::lock_guard<std::mutex> lk(g_sessionMx);
         g_apiEnabled = false;
@@ -853,8 +948,10 @@ void Shutdown()
 
 void Configure(bool enabled, const std::string& whitelistSpec)
 {
+    if (enabled) g_shuttingDown.store(false, std::memory_order_seq_cst);
     std::lock_guard<std::mutex> lk(g_sessionMx);
     g_apiEnabled = enabled;
+    g_apiEnabledAtomic.store(enabled, std::memory_order_release);
     g_whitelistSpec = whitelistSpec;
     for (auto& s : g_sessions) {
         if (!s.active) continue;
@@ -998,6 +1095,7 @@ void ClearAll()
     Shutdown();
     std::lock_guard<std::mutex> lk(g_sessionMx);
     g_selfModule = nullptr;
+    g_shuttingDown.store(false, std::memory_order_seq_cst);
 }
 
 } // namespace testing

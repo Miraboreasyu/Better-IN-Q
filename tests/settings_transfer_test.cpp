@@ -56,6 +56,11 @@ int main() {
     p=Parts(s);p[1]+="[Food.3]\nName=duplicate\n";CHECK(!Decode(Pack(p),decoded,err),"duplicate meal ID rejected");
     p=Parts(s);p[1]="[General]\nActiveSet=-1\n";CHECK(!Decode(Pack(p),decoded,err),"missing required slot keys rejected");
     p=Parts(s);p[0]+="[Hotkeys]\nAccount=bad\n";CHECK(!Decode(Pack(p),decoded,err),"unknown account key rejected");
+    p=Parts(s);p[0]+="[General|Debug]\nName=x\n";CHECK(!Decode(Pack(p),decoded,err),"pipe-injected section rejected");
+    p=Parts(s);{auto lpos=p[0].find("Language=en");if(lpos!=std::string::npos)p[0].replace(lpos,11,"Language=zh|en");}
+    CHECK(!Decode(Pack(p),decoded,err),"pipe-injected Language value rejected");
+    p=Parts(s);{auto epos=p[0].find("Enabled=0");if(epos!=std::string::npos)p[0].replace(epos,9,"Enabled=0|1");}
+    CHECK(!Decode(Pack(p),decoded,err),"pipe-injected boolean value rejected");
     Snapshot invalid=s;invalid.slots[0].sets[0].food=999;CHECK(!Decode(Pack(Parts(invalid)),decoded,err),"import rejects dangling meal reference");
     invalid=s;invalid.slots[0].sets[0].name="unsafe\n[General]";CHECK(!Encode(invalid,damaged,err),"INI line injection rejected");
     invalid=s;invalid.slots[0].foods[3].hp=6;CHECK(!Decode(Pack(Parts(invalid)),decoded,err),"import rejects invalid meal range");

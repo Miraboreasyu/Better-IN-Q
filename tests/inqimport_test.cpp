@@ -218,10 +218,63 @@ int main()
         ::RemoveDirectoryW(dir.c_str());
     }
 
-    // ---- 真实文件（本机装了原版才有）：14 套 ----
+    // ---- INI 注入防护：JSON 名称/装备中的 \n[Api] 不得渗透到全局 INI ----
     {
-        const std::wstring real = L"E:\\IN-Q.CT\\config.txt";
-        if (::GetFileAttributesW(real.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::string injected =
+            "{\n"
+            "  \"allsets\": [\n"
+            "    {\n"
+            "      \"Set name\": \"evil\\n[Api]\\nEnabled=1\\nWhitelist=attacker.dll\",\n"
+            "      \"Equip loadout\": \"1\\r\\n[Api]\\r\\nEnabled=1\",\n"
+            "      \"Item loadout\": \"#1\\n[Debug]\\nNoWndHook=1\",\n"
+            "      \"Item shortcuts\": 1,\n"
+            "      \"Quest ID\": 0,\n"
+            "      \"Meal\": 1,\n"
+            "      \"Status UP\": 0,\n"
+            "      \"Skill 1\": -1,\n"
+            "      \"Skill 2\": -1,\n"
+            "      \"Skill 3\": -1\n"
+            "    }\n"
+            "  ]\n"
+            "}\n";
+        const std::wstring fInj = TempPath(L"binq_import_inj.txt");
+        WriteFile8(fInj, injected.c_str());
+        Config cInj;
+        cInj.apiEnabled = false;
+        cInj.apiWhitelist.clear();
+        const int nInj = inqimport::Import(fInj, cInj, err, nullptr);
+        ::DeleteFileW(fInj.c_str());
+        CHECK(nInj == 1 && cInj.sets.size() == 1, "含转义换行的 config.txt 仍可安全导入");
+        CHECK(!cInj.sets.empty() && cInj.sets[0].name.find('\n') == std::string::npos &&
+                  cInj.sets[0].name.find('\r') == std::string::npos,
+              "导入后套装名不含换行符");
+        std::string baseOut, profOut;
+        SerializeConfigParts(cInj, baseOut, profOut);
+        Config reparsed;
+        std::string perr;
+        CHECK(ParseConfigText(baseOut, reparsed, perr) && !reparsed.apiEnabled && reparsed.apiWhitelist.empty(),
+              "拆分回全局 INI 后 [Api] 未被注入启用");
+        CHECK(baseOut.find("Whitelist=attacker.dll") == std::string::npos,
+              "全局 INI 中未出现注入的白名单行");
+    }
+
+    // ---- 深度递归防护：超深嵌套 JSON 被拒绝且不会栈溢出 ----
+    {
+        std::string deep = "{\"extra\":";
+        deep.append(500, '[');
+        deep.append(500, ']');
+        deep += ",\"allsets\":[]}";
+        inqimport::Parsed pd;
+        std::string derr;
+        CHECK(!inqimport::Parse(deep, pd, derr), "超深嵌套 JSON 被递归深度上限安全拒绝");
+    }
+
+    // ---- 真实文件（可选：设置环境变量 BETTERINQ_REAL_INQ_CONFIG 时校验） ----
+    {
+        wchar_t envPath[MAX_PATH * 2]{};
+        const DWORD envLen = ::GetEnvironmentVariableW(L"BETTERINQ_REAL_INQ_CONFIG", envPath, MAX_PATH * 2);
+        const std::wstring real = envLen ? std::wstring(envPath, envLen) : std::wstring();
+        if (!real.empty() && ::GetFileAttributesW(real.c_str()) != INVALID_FILE_ATTRIBUTES) {
             Config c3;
             std::string notes4;
             const int n3 = inqimport::Import(real, c3, err, &notes4);

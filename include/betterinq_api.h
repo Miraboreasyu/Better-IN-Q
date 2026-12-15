@@ -144,36 +144,45 @@ typedef struct BetterINQ_CommandStatus {
     uint32_t reserved;
 } BetterINQ_CommandStatus;
 
+#if defined(_MSC_VER) || defined(__MINGW32__)
+#define BETTERINQ_CALL __cdecl
+#else
+#define BETTERINQ_CALL
+#endif
+
+// Caller note: zero-initialize out-structs (or set structSize = sizeof(*out))
+// before calling AcquireApi, GetStatus, or GetCommandStatus.
 typedef struct BetterINQ_ApiV1 {
     uint32_t structSize;
     uint32_t version;
 
-    int32_t (*Release)(BetterINQ_Session session);
-    int32_t (*GetStatus)(BetterINQ_Session session, BetterINQ_Status* outStatus);
-    int32_t (*ListSets)(BetterINQ_Session session, BetterINQ_SetInfo* outSets, uint32_t capacity, uint32_t* outCount);
-    int32_t (*ListFoods)(BetterINQ_Session session, BetterINQ_FoodInfo* outFoods, uint32_t capacity, uint32_t* outCount);
-    int32_t (*ResolveItemStore)(BetterINQ_Session session, int32_t store, int32_t* outDisplay);
-    int32_t (*GetCommandStatus)(BetterINQ_Session session, uint64_t requestId, BetterINQ_CommandStatus* outStatus);
+    int32_t (BETTERINQ_CALL *Release)(BetterINQ_Session session);
+    int32_t (BETTERINQ_CALL *GetStatus)(BetterINQ_Session session, BetterINQ_Status* outStatus);
+    int32_t (BETTERINQ_CALL *ListSets)(BetterINQ_Session session, BetterINQ_SetInfo* outSets, uint32_t capacity, uint32_t* outCount);
+    int32_t (BETTERINQ_CALL *ListFoods)(BetterINQ_Session session, BetterINQ_FoodInfo* outFoods, uint32_t capacity, uint32_t* outCount);
+    int32_t (BETTERINQ_CALL *ResolveItemStore)(BetterINQ_Session session, int32_t store, int32_t* outDisplay);
+    int32_t (BETTERINQ_CALL *GetCommandStatus)(BetterINQ_Session session, uint64_t requestId, BetterINQ_CommandStatus* outStatus);
 
     // Ephemeral session-only changes (do NOT write to BetterINQ.ini until PersistConfig)
-    int32_t (*PatchSessionConfig)(BetterINQ_Session session, const BetterINQ_ConfigPatch* patch, uint64_t* outRequestId);
-    int32_t (*ResetSessionOverrides)(BetterINQ_Session session, uint64_t* outRequestId);
-    int32_t (*PersistConfig)(BetterINQ_Session session, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *PatchSessionConfig)(BetterINQ_Session session, const BetterINQ_ConfigPatch* patch, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *ResetSessionOverrides)(BetterINQ_Session session, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *PersistConfig)(BetterINQ_Session session, uint64_t* outRequestId);
 
     // Actions (async queued to Better-IN-Q worker loop, respecting Active/Dormant & safety gates)
-    int32_t (*RequestRestart)(BetterINQ_Session session, const BetterINQ_RestartParams* paramsOrNull, uint64_t* outRequestId);
-    int32_t (*RequestResetOnly)(BetterINQ_Session session, uint64_t* outRequestId);
-    int32_t (*RequestApplyActiveSet)(BetterINQ_Session session, uint64_t* outRequestId);
-    int32_t (*RequestApplyLoadout)(BetterINQ_Session session, const BetterINQ_LoadoutParams* params, uint64_t* outRequestId);
-    int32_t (*RequestQueueSet)(BetterINQ_Session session, int32_t setId, uint64_t* outRequestId);
-    int32_t (*RequestPouchRefill)(BetterINQ_Session session, uint64_t* outRequestId);
-    int32_t (*CancelPending)(BetterINQ_Session session, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *RequestRestart)(BetterINQ_Session session, const BetterINQ_RestartParams* paramsOrNull, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *RequestResetOnly)(BetterINQ_Session session, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *RequestApplyActiveSet)(BetterINQ_Session session, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *RequestApplyLoadout)(BetterINQ_Session session, const BetterINQ_LoadoutParams* params, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *RequestQueueSet)(BetterINQ_Session session, int32_t setId, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *RequestPouchRefill)(BetterINQ_Session session, uint64_t* outRequestId);
+    int32_t (BETTERINQ_CALL *CancelPending)(BetterINQ_Session session, uint64_t* outRequestId);
 } BetterINQ_ApiV1;
 
-typedef int32_t (*BetterINQ_AcquireApiFn)(uint32_t apiVersion,
-                                          const char* callerTag,
-                                          BetterINQ_Session* outSession,
-                                          BetterINQ_ApiV1* outApi);
+typedef int32_t (BETTERINQ_CALL *BetterINQ_IsInstalledFn)(void);
+typedef int32_t (BETTERINQ_CALL *BetterINQ_AcquireApiFn)(uint32_t apiVersion,
+                                                         const char* callerTag,
+                                                         BetterINQ_Session* outSession,
+                                                         BetterINQ_ApiV1* outApi);
 
 #ifdef __cplusplus
 }

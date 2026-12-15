@@ -146,10 +146,18 @@ int main()
         CHECK(logText.find(exeSha) != std::string::npos && logText.find("api_test.exe") != std::string::npos,
               "diagnostic log includes caller filename + SHA256 for INI onboarding");
 
-        // Bad version check
-        CHECK(api::testing::AcquireForModulePath(exeMod, exePath, 99u, "badver", &sess, &tbl)
-                  == BETTERINQ_ERR_BAD_VERSION,
-              "bad API version rejected");
+        // Bad version check must NOT clobber caller's outApi buffer
+        BetterINQ_ApiV1 canaryTbl{};
+        canaryTbl.structSize = 0x12345678u;
+        canaryTbl.version = 0xCAFEBABEu;
+        CHECK(api::testing::AcquireForModulePath(exeMod, exePath, 99u, "badver", &sess, &canaryTbl)
+                  == BETTERINQ_ERR_BAD_VERSION && canaryTbl.version == 0xCAFEBABEu,
+              "bad API version rejected without clobbering outApi");
+
+        // Mismatched structSize rejected without clobbering
+        CHECK(api::testing::AcquireForModulePath(exeMod, exePath, BETTERINQ_API_VERSION_1, "badsize", &sess, &canaryTbl)
+                  == BETTERINQ_ERR_INVALID_ARG && canaryTbl.version == 0xCAFEBABEu,
+              "mismatched structSize rejected without clobbering outApi");
 
         // Cross-module _ReturnAddress verification: bind a session to kernel32, then call from api_test.exe
         const HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll");
@@ -240,11 +248,26 @@ int main()
         api::Configure(true, "someone_else.dll");
         CHECK(tbl.GetStatus(sess, &st) == BETTERINQ_ERR_INVALID_SESSION, "Configure revokes removed whitelist caller");
 
-        // Re-acquire and explicit Release invalidates token
+        // Re-acquire and explicit Release invalidates token; also verify UTF-8 safe CopyTrunc
         api::Configure(true, "api_test.exe:" + exeSha);
         CHECK(api::testing::AcquireForModulePath(exeMod, exePath, BETTERINQ_API_VERSION_1, "runner2", &sess, &tbl) == BETTERINQ_OK,
               "re-acquire succeeds");
+        {
+            Config utfCfg = effCfg;
+            // 50 CJK chars = 150 UTF-8 bytes > 127 bytes buffer
+            utfCfg.sets[0].name.clear();
+            for (int i = 0; i < 50; ++i) utfCfg.sets[0].name += "\xE9\xBB\x91"; // "黑" (3 bytes)
+            api::PublishSnapshot(true, true, true, true, 1, live, utfCfg, false, s2d);
+            BetterINQ_SetInfo ubuf[2]{};
+            std::uint32_t ucnt = 0;
+            CHECK(tbl.ListSets(sess, ubuf, 2, &ucnt) == BETTERINQ_OK && ucnt == 1, "ListSets with 50 CJK chars");
+            const std::size_t len = std::strlen(ubuf[0].nameUtf8);
+            const int wlen = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ubuf[0].nameUtf8, (int)len, nullptr, 0);
+            CHECK(len == 126 && wlen == 42, "CopyTrunc preserves valid UTF-8 boundary (len=%zu, chars=%d)", len, wlen);
+        }
+        CHECK(api::IsSessionActive(sess), "IsSessionActive returns true before Release");
         CHECK(tbl.Release(sess) == BETTERINQ_OK, "Release succeeds");
+        CHECK(!api::IsSessionActive(sess), "IsSessionActive returns false after Release");
         CHECK(tbl.GetStatus(sess, &st) == BETTERINQ_ERR_INVALID_SESSION, "released session rejected");
     }
 

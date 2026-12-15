@@ -49,13 +49,21 @@ bool ReadFileUtf8(const std::wstring& path, std::string& out)
 
 bool WriteFileUtf8(const std::wstring& path, const std::string& text)
 {
-    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    const std::wstring tmp = path + L".tmp." + std::to_wstring(::GetCurrentProcessId()) + L"." +
+                             std::to_wstring(::GetTickCount64());
+    HANDLE h = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD wrote = 0;
-    const BOOL ok = ::WriteFile(h, text.data(), (DWORD)text.size(), &wrote, nullptr);
+    const BOOL ok = ::WriteFile(h, text.data(), (DWORD)text.size(), &wrote, nullptr) &&
+                    wrote == text.size() && ::FlushFileBuffers(h);
     ::CloseHandle(h);
-    return ok && wrote == text.size();
+    if (!ok) { ::DeleteFileW(tmp.c_str()); return false; }
+    if (!::MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        ::DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 
 // 只读 Steam 的配置；解析和身份选择与 I/O 分离。
@@ -336,10 +344,12 @@ std::vector<int> SlotsWithData()
     if (h == INVALID_HANDLE_VALUE) return slots;
     do {
         const std::string name = Narrow(fd.cFileName);
+        if (name.size() != prefix.size() + 5) continue;
         if (name.compare(0, prefix.size(), prefix) != 0) continue;
-        if (name.size() < prefix.size() + 5) continue;
-        const int n = std::atoi(name.c_str() + prefix.size());
-        if (n >= 1 && n <= 3) slots.push_back(n);
+        const char digit = name[prefix.size()];
+        if (digit < '1' || digit > '3') continue;
+        if (::_stricmp(name.c_str() + prefix.size() + 1, ".ini") != 0) continue;
+        slots.push_back(digit - '0');
     } while (::FindNextFileW(h, &fd));
     ::FindClose(h);
     return slots;

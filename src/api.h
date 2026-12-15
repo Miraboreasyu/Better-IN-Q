@@ -84,6 +84,9 @@ struct ExternalSessionOverrides {
 
 void Init(HMODULE selfModule);
 void Shutdown();
+void MarkProcessDetach() noexcept;
+bool Enabled() noexcept;
+bool IsSessionActive(BetterINQ_Session session);
 
 // Update [Api] Enabled/Whitelist policy; revokes any active session no longer matching.
 void Configure(bool enabled, const std::string& whitelistSpec);

@@ -134,15 +134,17 @@ struct Reader {
         Ws();
         std::size_t a = i;
         if (i < s.size() && (s[i] == '-' || s[i] == '+')) ++i;
+        const std::size_t d = i;
         while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
-        if (i == a) return false;
+        if (i == d) { i = a; return false; }
         v = std::strtol(s.substr(a, i - a).c_str(), nullptr, 10);
         return true;
     }
 
-    // 跳过任何值的语法（不认的键用）
-    bool Skip()
+    // 跳过任何值的语法（不认的键用）；限制递归深度防止恶意深嵌套 JSON 导致栈溢出。
+    bool Skip(int depth = 0)
     {
+        if (depth > 64) return false;
         Ws();
         if (i >= s.size()) return false;
         if (s[i] == '"') {
@@ -163,7 +165,7 @@ struct Reader {
                     ++i;
                     continue;
                 }
-                if (!Skip()) return false;
+                if (!Skip(depth + 1)) return false;
             }
         }
         std::size_t a = i;
@@ -462,12 +464,26 @@ int Import(const std::wstring& path, Config& cfg, std::string& err, std::string*
         err = "打不开 " + Narrow(path);
         return -1;
     }
-    LARGE_INTEGER size;
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(f, &size)) {
+        ::CloseHandle(f);
+        err = "读取 config.txt 大小失败";
+        return -1;
+    }
+    if (size.QuadPart > (16LL << 20)) {
+        ::CloseHandle(f);
+        err = "config.txt 太大（超过 16 MB）";
+        return -1;
+    }
     std::string text;
-    if (::GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (16 << 20)) {
+    if (size.QuadPart > 0) {
         text.resize(static_cast<std::size_t>(size.QuadPart));
         DWORD got = 0;
-        if (!::ReadFile(f, text.data(), static_cast<DWORD>(text.size()), &got, nullptr)) got = 0;
+        if (!::ReadFile(f, text.data(), static_cast<DWORD>(text.size()), &got, nullptr)) {
+            ::CloseHandle(f);
+            err = "读取 config.txt 失败";
+            return -1;
+        }
         text.resize(got);
     }
     ::CloseHandle(f);
@@ -495,16 +511,26 @@ int Import(const std::wstring& path, Config& cfg, std::string& err, std::string*
     // 面板的打开快捷键不导：原版根本没有面板，这一项是插件自己加的
     (void)p.hkOpen;
 
+    auto sanitizeSingleLine = [](const std::string& raw) {
+        std::string out;
+        out.reserve(raw.size());
+        for (char ch : raw) {
+            if (ch == '\r' || ch == '\n' || ch == '\0') continue;
+            out.push_back(ch);
+        }
+        return out;
+    };
+
     int imported = 0;
     int index = 0;
     for (const Entry& e : p.sets) {
         ++index;
         LoadoutSet s;
         s.id = cfg.AllocSetId();   // 发号只增不减：导入不会顶掉别处引用的旧编号
-        s.name = Trim(e.name);
+        s.name = Trim(sanitizeSingleLine(e.name));
         if (s.name.empty()) s.name = "Set " + std::to_string(index);
-        s.equip = e.equip;
-        s.item = e.item;
+        s.equip = Trim(sanitizeSingleLine(e.equip));
+        s.item = Trim(sanitizeSingleLine(e.item));
         s.linkRadial = e.linkRadial;
         s.quest = e.quest;
 

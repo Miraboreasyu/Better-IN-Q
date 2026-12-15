@@ -42,6 +42,7 @@ bool Number(const std::string& s, int lo, int hi, int* output = nullptr) {
     return true;
 }
 bool In(const std::string& s, const char* names) {
+    if (s.empty() || s.find('|') != std::string::npos) return false;
     return (std::string("|") + names + "|").find("|" + s + "|") != std::string::npos;
 }
 bool List(const std::string& s, int lo, int hi, int count = -1) {

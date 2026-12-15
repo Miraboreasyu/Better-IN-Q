@@ -72,8 +72,17 @@ namespace {
 // 配置 → ini 文本。默认配置和面板保存共用这一份模板。
 std::string Render(const Config& c, bool includeApi = true)
 {
-    auto kv = [](const char* k, const std::string& v, const char* note) {
-        std::string line = std::string(k) + "=" + v;
+    auto sanitizeValue = [](const std::string& raw) {
+        std::string clean;
+        clean.reserve(raw.size());
+        for (char ch : raw) {
+            if (ch == '\r' || ch == '\n' || ch == '\0') continue;
+            clean.push_back(ch);
+        }
+        return clean;
+    };
+    auto kv = [&](const char* k, const std::string& v, const char* note) {
+        std::string line = std::string(k) + "=" + sanitizeValue(v);
         if (note && *note) {
             if (line.size() < 21) line.append(21 - line.size(), ' ');
             line += " ; ";
