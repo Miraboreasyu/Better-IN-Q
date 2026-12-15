@@ -12,6 +12,11 @@
 #endif
 
 namespace palico {
+#ifdef _WIN32
+namespace {
+bool NativeWrite(void*, std::uintptr_t at, const void* from, std::size_t n);
+}
+#endif
 namespace {
 constexpr std::size_t kLockBegin = 8, kLockEnd = 48; // Win64 CRITICAL_SECTION, 40 bytes.
 constexpr std::size_t kXp = 0x10265c, kGadgetXp = 0x102660;
@@ -121,15 +126,15 @@ bool ApplyLoadoutGame(const Reader& r,std::uintptr_t exe,int loadout,std::string
     }
     const int n=loadout-1;
     const std::uint32_t idx=std::uint32_t(n%8),page=std::uint32_t(n/8);
-    if (!hook::WriteMem(idxPtr+0x274,&idx,sizeof idx)||!hook::WriteMem(pagePtr+0x240,&page,sizeof page)) {
-        hook::WriteMem(idxPtr+0x274,&oldIdx,sizeof oldIdx);
-        hook::WriteMem(pagePtr+0x240,&oldPage,sizeof oldPage);
+    if (!NativeWrite(nullptr,idxPtr+0x274,&idx,sizeof idx)||!NativeWrite(nullptr,pagePtr+0x240,&page,sizeof page)) {
+        NativeWrite(nullptr,idxPtr+0x274,&oldIdx,sizeof oldIdx);
+        NativeWrite(nullptr,pagePtr+0x240,&oldPage,sizeof oldPage);
         error="Palico loadout: cannot set the menu cursor; nothing applied"; return false;
     }
     using Fn=std::uintptr_t(*)(void*,std::uintptr_t,std::uintptr_t);
     reinterpret_cast<Fn>(fn)(&obj,0,0);
-    const bool restoredIdx=hook::WriteMem(idxPtr+0x274,&oldIdx,sizeof oldIdx);
-    const bool restoredPage=hook::WriteMem(pagePtr+0x240,&oldPage,sizeof oldPage);
+    const bool restoredIdx=NativeWrite(nullptr,idxPtr+0x274,&oldIdx,sizeof oldIdx);
+    const bool restoredPage=NativeWrite(nullptr,pagePtr+0x240,&oldPage,sizeof oldPage);
     std::uint32_t verifyIdx=0,verifyPage=0;
     if (!restoredIdx || !restoredPage || !r.Get(idxPtr+0x274,verifyIdx) ||
         !r.Get(pagePtr+0x240,verifyPage) || verifyIdx!=oldIdx || verifyPage!=oldPage) {
@@ -206,8 +211,12 @@ Result ApplyWithBackend(const Options& o, const std::filesystem::path& directory
     // equips, not the currently equipped one. The saved loadout record stores
     // its gadget at +0x13b680 (DLL 9e00), one 0x130-byte record per loadout.
     int gadget = static_cast<std::int32_t>(Word(snapshot, kGadget));
-    if (o.loadout > 0)
-        gadget = static_cast<std::int32_t>(Word(snapshot, 0x13b680 + std::size_t(o.loadout - 1) * 0x130));
+    if (o.loadout > 0) {
+        const std::size_t recOff = std::size_t(o.loadout - 1) * 0x130;
+        if (Word(snapshot, 0x13b674 + recOff) == 0xFFFFFFFFu)
+            return fail("Selected Palico loadout slot is empty; nothing written");
+        gadget = static_cast<std::int32_t>(Word(snapshot, 0x13b680 + recOff));
+    }
     if (o.gadget!=-1 && o.gadget!=gadget)
         return fail("Gadget selection blocked: slot+0x2d4 getter confirmed, but game setter/cache synchronization is not verified");
     if (o.deploy!=-1) {

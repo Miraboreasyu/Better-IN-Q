@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace inq {
 
@@ -75,12 +76,12 @@ class ActiveCall {
 public:
     ActiveCall()
     {
-        if (!g_enabled.load(std::memory_order_acquire)) return;
-        g_inflight.fetch_add(1, std::memory_order_acq_rel);
-        if (g_enabled.load(std::memory_order_acquire)) active_ = true;
-        else g_inflight.fetch_sub(1, std::memory_order_release);
+        if (!g_enabled.load(std::memory_order_seq_cst)) return;
+        g_inflight.fetch_add(1, std::memory_order_seq_cst);
+        if (g_enabled.load(std::memory_order_seq_cst)) active_ = true;
+        else g_inflight.fetch_sub(1, std::memory_order_seq_cst);
     }
-    ~ActiveCall() { if (active_) g_inflight.fetch_sub(1, std::memory_order_release); }
+    ~ActiveCall() { if (active_) g_inflight.fetch_sub(1, std::memory_order_seq_cst); }
     explicit operator bool() const { return active_; }
 private:
     bool active_ = false;
@@ -188,14 +189,16 @@ EquipApplyFn ResolveEquipApplyFn()
 {
     if (g_equipApplyFn) return g_equipApplyFn;
     const std::uintptr_t fn = Rd<std::uintptr_t>(kVtEquipApply + 0x70);
-    return (fn && Readable(fn, 1)) ? reinterpret_cast<EquipApplyFn>(fn) : nullptr;
+    if (fn && Readable(fn, 1)) g_equipApplyFn = reinterpret_cast<EquipApplyFn>(fn);
+    return g_equipApplyFn;
 }
 
 ResetApplyFn ResolveResetApplyFn()
 {
     if (g_resetApplyFn) return g_resetApplyFn;
     const std::uintptr_t fn = Rd<std::uintptr_t>(kVtReset + 0x70);
-    return (fn && Readable(fn, 1)) ? reinterpret_cast<ResetApplyFn>(fn) : nullptr;
+    if (fn && Readable(fn, 1)) g_resetApplyFn = reinterpret_cast<ResetApplyFn>(fn);
+    return g_resetApplyFn;
 }
 
 void CantQ()
@@ -332,14 +335,22 @@ void OnApplyResetAndEquip(Ctx* c)
         g.restart = 3;
         return;
     }
-    g.restart = 3;
     if (st != 2 || Rd<std::uint32_t>(q + 0x54) != 2) { CantQ(); return; }   // 不在任务里
+
+    // 先验证所有必要对象与重置函数均有效，再提交状态与执行重置（避免暴露瞬态无效 restart 值）
+    const std::uintptr_t a = P(ui + 0xA8);
+    if (a < 0xB0) { CantQ(); return; }
+    const std::uintptr_t rdi = a - 0xB0;
+    const std::uintptr_t rsi = P(a + 0x260);
+    const ResetApplyFn resetFn = ResolveResetApplyFn();
+    if (!rsi || !resetFn) { CantQ(); return; }
 
     // optioncheck（CT：Restart+6 = 这一次只重置，用过就清掉）
     const bool resetOnly = g.optResetOnly != 0;
     g.optResetOnly = 0;
-    g.restart = resetOnly ? 0 : 3;   // 只重置：触发游戏的复位之后就收工，不接任务、不出发
-    if (!resetOnly && !(g.optAcceptOnly == 1 || g.optReset == 1)) g.restart = 2;   // 直接重开：拦住回据点
+    std::int32_t nextRestart = resetOnly ? 0 : 3;   // 只重置：触发游戏的复位之后就收工，不接任务、不出发
+    if (!resetOnly && !(g.optAcceptOnly == 1 || g.optReset == 1)) nextRestart = 2;   // 直接重开：拦住回据点
+    g.restart = nextRestart;
 
     // ifquest：死了的话先补满血、把动作清零，免得重置卡在倒地状态
     const std::uintptr_t pl = P(P(pPlayerA) + 0x108);
@@ -350,12 +361,6 @@ void OnApplyResetAndEquip(Ctx* c)
     }
 
     // resetmain：在游戏线程里直接触发游戏自己的重置函数，不改动 msgPlay 原寄存器
-    const std::uintptr_t a = P(ui + 0xA8);
-    if (a < 0xB0) { CantQ(); return; }
-    const std::uintptr_t rdi = a - 0xB0;
-    const std::uintptr_t rsi = P(a + 0x260);
-    const ResetApplyFn resetFn = ResolveResetApplyFn();
-    if (!rsi || !resetFn) { CantQ(); return; }
     Wr<std::uint64_t>(rsi + 0x2478, kResetCmd);
     Wr<std::uint64_t>(rsi + 0x2480, rsi + 0x1850);
     Wr<std::uint64_t>(rsi + 0x24B0, rsi + 0x2478);
@@ -396,7 +401,7 @@ void OnQuestLoad(Ctx* c)
         Wr<std::uint32_t>(r + 0x28F0, 8);                              // 出发
         const std::uintptr_t q = P(pQuest);
         c->rbx = q;
-        const std::uint32_t stage = Rd<std::uint32_t>(q + 0x291B0);
+        const std::uint32_t stage = q ? Rd<std::uint32_t>(q + 0x291B0) : 0;
         // 普通地图（101~109）默认营地起始；勾了翼龙起始就不改
         if (stage > 100 && stage <= 109 && g.optWyvern != 1) Wr<std::uint32_t>(r + 0x28F8, 1);
         g.restart = 0;
@@ -424,12 +429,15 @@ void OnQuestLoad(Ctx* c)
     // accept
     const std::uintptr_t rbx = P(ui + 0x3C8);
     c->rbx = rbx;
+    if (!rbx) { Stop(c, 0); return; }
     std::uint32_t qid = g.questId;
     if (!gamedata::ValidQuestId((int)qid)) {                           // Z：用上一次的任务
         const std::uintptr_t last = P(ui + 0x3B8);
         c->rax = last;
-        if (Rd<std::uint32_t>(last + 0x2B94) == 0xFFFFFFFF) { Stop(c, last); return; }
-        qid = Rd<std::uint32_t>(last + 0x2B94);
+        if (!last || !Readable(last + 0x2B94, sizeof(std::uint32_t))) { Stop(c, last); return; }
+        const std::uint32_t lastId = Rd<std::uint32_t>(last + 0x2B94);
+        if (lastId == 0xFFFFFFFF || !gamedata::ValidQuestId((int)lastId)) { Stop(c, last); return; }
+        qid = lastId;
         g.questId = qid;
     }
     // Y
@@ -565,8 +573,9 @@ bool Install(const Config& cfg, std::string& report)
             if (!fixedOk[i]) report += std::string("  ") + fixed[i].name + " 被改过\n";
     }
 
-    // 黑龙开局脱衣装的修复：函数开头，rsi==0 时直接返回。这是修 bug，一直开着
-    {
+    // 核心钩子失败时不打任何非核心补丁，保持游戏代码干净。
+    if (core) {
+        // 黑龙开局脱衣装的修复：函数开头，rsi==0 时直接返回。这是修 bug，一直开着
         if (fixedOk[3]) {
             hook::Emitter e;
             e.b({0x48, 0x85, 0xF6, 0x75, 0x01, 0xC3})       // test rsi,rsi ; jnz +1 ; ret
@@ -578,27 +587,27 @@ bool Install(const Config& cfg, std::string& report)
         } else {
             report += "·衣装修复没装（那里被别的模组改过，比如 MantleRemover）\n";
         }
-    }
 
-    // 缩短转场黑屏 / 快速重置
-    if (core) PatchValue<std::uint32_t>(kQuickReset, 4, 5, "快速重置", report);
-    // 道具套装：读屏障可随开关立即装卸（不重启游戏）。初始状态跟随配置，
-    // 运行中由 main 在设置变化时调用 SetItemBarrier。
-    if (core) SetItemBarrier(cfg.itemAutoApply);
-    if (cfg.quickBlackout) {
-        PatchValue<float>(kBlackOut1, 1.4f, 0.1f, "转场黑屏1", report);
-        PatchValue<float>(kBlackOut2, 0.5f, 0.1f, "转场黑屏2", report);
-    }
+        // 缩短转场黑屏 / 快速重置
+        PatchValue<std::uint32_t>(kQuickReset, 4, 5, "快速重置", report);
+        // 道具套装：读屏障可随开关立即装卸（不重启游戏）。初始状态跟随配置，
+        // 运行中由 main 在设置变化时调用 SetItemBarrier。
+        SetItemBarrier(cfg.itemAutoApply);
+        if (cfg.quickBlackout) {
+            PatchValue<float>(kBlackOut1, 1.4f, 0.1f, "转场黑屏1", report);
+            PatchValue<float>(kBlackOut2, 0.5f, 0.1f, "转场黑屏2", report);
+        }
 
-    // Original speedrun_util identifies this as uGUIQuestPrepare::depart.
-    // Intercept before its first instruction, while the hub UI is still alive.
-    const auto depart = hook::FindAll(tb, tl,
-        "48 89 5C 24 20 55 48 83 EC 40 48 8B E9 C6 81 84 2B 00 00 00");
-    static const std::uint8_t departHead[] = {0x48,0x89,0x5C,0x24,0x20};
-    if (depart.size()!=1 || !hook::InstallCtxHook(depart[0],5,OnItemDeparture,departHead,sizeof(departHead))) {
-        report += "Departure item hook unavailable; departure auto-apply disabled.\n";
-        Log("item departure: hook unavailable (%zu matches)",depart.size());
-    } else Log("item departure: pre-depart hook installed");
+        // Original speedrun_util identifies this as uGUIQuestPrepare::depart.
+        // Intercept before its first instruction, while the hub UI is still alive.
+        const auto depart = hook::FindAll(tb, tl,
+            "48 89 5C 24 20 55 48 83 EC 40 48 8B E9 C6 81 84 2B 00 00 00");
+        static const std::uint8_t departHead[] = {0x48,0x89,0x5C,0x24,0x20};
+        if (depart.size()!=1 || !hook::InstallCtxHook(depart[0],5,OnItemDeparture,departHead,sizeof(departHead))) {
+            report += "Departure item hook unavailable; departure auto-apply disabled.\n";
+            Log("item departure: hook unavailable (%zu matches)",depart.size());
+        } else Log("item departure: pre-depart hook installed");
+    }
     ApplyOptions(cfg);
     g_ready = core;
     return core;
@@ -692,10 +701,16 @@ bool ReadLoadoutCells(std::uintptr_t slot, int store, ItemCell (&cells)[24])
 
 constexpr std::uintptr_t kItemOrder = 0x37FF8;
 
-// 读顺序表；不是 0..79 的排列就当没排过序（显示编号 = 存放格）
-bool ItemOrder(std::uintptr_t slot, std::uint8_t order[80])
+// 读顺序表；不是 0..79 的排列就当没排过序（显示编号 = 存放格）。
+// 仅当 slot+kItemOrder 内存本身不可读时返回 false 且设置 readable=false。
+bool ItemOrder(std::uintptr_t slot, std::uint8_t order[80], bool* readable = nullptr)
 {
-    if (!Readable(slot + kItemOrder, 80)) return false;
+    for (int j = 0; j < 80; ++j) order[j] = (std::uint8_t)j;
+    if (!Readable(slot + kItemOrder, 80)) {
+        if (readable) *readable = false;
+        return false;
+    }
+    if (readable) *readable = true;
     std::memcpy(order, reinterpret_cast<const void*>(slot + kItemOrder), 80);
     bool seen[80] = {};
     for (int i = 0; i < 80; ++i) {
@@ -711,9 +726,12 @@ bool ItemOrder(std::uintptr_t slot, std::uint8_t order[80])
 
 int ItemStoreOfDisplay(std::uintptr_t slot, int d)
 {
+    if (d < 1 || d > 80 || !slot) return 0;
     std::uint8_t order[80];
-    ItemOrder(slot, order);
-    return (d >= 1 && d <= 80) ? order[d - 1] + 1 : 0;
+    bool readable = false;
+    ItemOrder(slot, order, &readable);
+    if (!readable) return 0;
+    return order[d - 1] + 1;
 }
 
 // 返回显示编号（套用命令要的就是它）。"#存放格" 是按玩家排过序也不会错的写法；
@@ -726,7 +744,9 @@ int ResolveItem(const std::string& s)
         const std::uintptr_t slot = SaveSlot();
         if (st < 1 || st > 80 || !slot) return 0;
         std::uint8_t order[80];
-        ItemOrder(slot, order);
+        bool readable = false;
+        ItemOrder(slot, order, &readable);
+        if (!readable) return 0;
         for (int d = 1; d <= 80; ++d) {
             if (order[d - 1] + 1 == st) return d;
         }
@@ -853,7 +873,7 @@ RestartWatchdog g_restartWatchdog;       // 主循环拥有；新请求/取消/�
 void OpenEntrances()
 {
     ::InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_gateEnabled), 1);
-    g_enabled.store(true, std::memory_order_release);
+    g_enabled.store(true, std::memory_order_seq_cst);
 }
 
 void RestoreRadial()
@@ -868,11 +888,11 @@ void RestoreRadial()
 void CloseAndDrain()
 {
     ::InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_gateEnabled), 0);
-    g_enabled.store(false, std::memory_order_release);
+    g_enabled.store(false, std::memory_order_seq_cst);
     // Never call with a live ActiveCall (in particular, not from Tick's work
     // scope). Drain before clearing restart: an admitted callback/gate can
     // still publish a later stage until its inflight count reaches zero.
-    while (g_inflight.load(std::memory_order_acquire) != 0 ||
+    while (g_inflight.load(std::memory_order_seq_cst) != 0 ||
            ::InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&g_gateInflight), 0, 0) != 0)
         ::Sleep(0);
 }
@@ -1062,15 +1082,26 @@ bool RequestExplicitLoadout(const Config& cfg,
     if (equip < 0 || equip > 224 || itemDisplay < 0 || itemDisplay > 80) return false;
     if (food > 0 && !cfg.foods.count(food)) return false;
 
+    // 先完成全部校验，确保失败时零副作用（绝不提前提交装备或猫饭）。
+    const std::uintptr_t slot = (equip > 0 || itemDisplay > 0) ? SaveSlot() : 0;
     if (equip > 0) {
         if (!allowInQuest && !SafeImmediateEquip()) {
             return false;
         }
-        const std::uintptr_t slot = SaveSlot();
         if (!slot || !Readable(slot + std::uintptr_t(equip - 1) * 0x2B0 + 0x10CCF4, 4) ||
             Rd<std::uint32_t>(slot + std::uintptr_t(equip - 1) * 0x2B0 + 0x10CCF4) == 0xFFFFFFFF) {
             return false;
         }
+    }
+    if (itemDisplay > 0) {
+        const int st = slot ? ItemStoreOfDisplay(slot, itemDisplay) : 0;
+        if (!slot || !st || !Readable(slot + std::uintptr_t(st) * 0x768 + 0x278, 4) ||
+            Rd<std::uint32_t>(slot + std::uintptr_t(st) * 0x768 + 0x278) == 0) {
+            return false;
+        }
+    }
+
+    if (equip > 0) {
         g_externalAllowInQuest.store(allowInQuest, std::memory_order_release);
         g_pendingEquipApply.store(equip, std::memory_order_release);
     }
@@ -1078,12 +1109,6 @@ bool RequestExplicitLoadout(const Config& cfg,
         g.food = food;
     }
     if (itemDisplay > 0) {
-        const std::uintptr_t slot = SaveSlot();
-        const int st = slot ? ItemStoreOfDisplay(slot, itemDisplay) : 0;
-        if (!slot || !st || !Readable(slot + std::uintptr_t(st) * 0x768 + 0x278, 4) ||
-            Rd<std::uint32_t>(slot + std::uintptr_t(st) * 0x768 + 0x278) == 0) {
-            return false;
-        }
         g_pendingSetItem = itemDisplay;
         g_immediateSetItem = false;
         g_explicitHubItem = false;
@@ -1170,9 +1195,11 @@ bool RequestPouchRefill(const Config& cfg, bool ignoreHotkeyGate)
 }
 
 namespace {
+std::mutex g_itemCmdMx;
 bool EnsureItemCommand()
 {
     if (!g_ready) return false;
+    std::lock_guard<std::mutex> lk(g_itemCmdMx);
     // No executable patching. Verify the original command ABI before publishing
     // a private copy of its six-entry callable vtable.
     const std::uintptr_t table = kItemLoadoutCmd;
@@ -1288,7 +1315,9 @@ std::vector<NamedLoadout> ListItemLoadouts()
     const std::uintptr_t slot = SaveSlot();
     if (!slot) return r;
     std::uint8_t order[80];
-    ItemOrder(slot, order);
+    bool readable = false;
+    ItemOrder(slot, order, &readable);
+    if (!readable) return r;
     for (int d = 1; d <= 80; ++d) {
         const int st = order[d - 1] + 1;
         if (Rd<std::uint32_t>(slot + std::uintptr_t(st) * 0x768 + 0x278) == 0) continue;   // 空套装
@@ -1394,10 +1423,12 @@ void Tick(const Config& cfg)
     const bool idle = pload && Readable(pload + 0x1D04, 4) && Rd<std::uint32_t>(pload + 0x1D04) == 0;
     // Publish a slot-bound selection, but never submit on arrival. The actual
     // call runs on the game's GUI thread immediately before normal departure.
-    g_departureItem.store(0, std::memory_order_release);
     const LoadoutSet* departureSet = cfg.FindSetById(cfg.activeSet);
     const int departureDisplay = departureSet ? ResolveItem(departureSet->item) : 0;
-    g_departureSlot.store(slot, std::memory_order_release);
+    if (g_departureSlot.load(std::memory_order_acquire) != slot) {
+        g_departureItem.store(0, std::memory_order_release);
+        g_departureSlot.store(slot, std::memory_order_release);
+    }
     g_departureItem.store(departureDisplay, std::memory_order_release);
     const bool canSubmitItem = idle && g.restart == 0 &&
         (stage == 1 || stage == 2 || stage == 0xD);
@@ -1436,11 +1467,14 @@ void Tick(const Config& cfg)
                 g_hasPendingLink = false;
             }
             // Publish the mode inside our callable, not in the user's save.
-            // Auto-apply intentionally includes radial even when linkRadial is off.
+            // Auto-apply intentionally includes radial when linkRadial wasn't explicitly overridden to false;
+            // explicit hub/API requests honoring linkRadial=false encode bit 0 (1 = leave radial unchanged).
+            const std::uint32_t leaveRadialBit = (ownCommand && g_hasPendingLink && !g_pendingLink) ? 1u : 0u;
+            const std::uint32_t modeWord = (forcedHub ? kExplicitHubItem : 0u) | leaveRadialBit;
             Wr<std::uint64_t>(uib + 0x4F60, ownCommand
                 ? reinterpret_cast<std::uintptr_t>(g_itemCommandTable) : kItemLoadoutCmd);
             Wr<std::uint64_t>(uib + 0x4F68, (std::uint64_t)(n - 1) |
-                (forcedHub ? (std::uint64_t(kExplicitHubItem) << 32) : 0));
+                (std::uint64_t(modeWord) << 32));
             g_explicitHubItem = false;
             if (ownCommand) g_hasPendingLink = false;
             Wr<std::uint64_t>(uib + 0x4F98, uib + 0x4F60);

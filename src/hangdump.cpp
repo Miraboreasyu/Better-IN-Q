@@ -6,6 +6,7 @@
 #include <tlhelp32.h>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 
 namespace hangdump {
 namespace {
@@ -16,14 +17,70 @@ typedef BOOL(WINAPI* StackWalk64Fn)(DWORD, HANDLE, HANDLE, LPSTACKFRAME64, PVOID
 typedef PVOID(WINAPI* SymFunctionTableAccess64Fn)(HANDLE, DWORD64);
 typedef DWORD64(WINAPI* SymGetModuleBase64Fn)(HANDLE, DWORD64);
 typedef BOOL(WINAPI* SymInitializeFn)(HANDLE, PCSTR, BOOL);
+typedef BOOL(WINAPI* SymRefreshModuleListFn)(HANDLE);
 typedef DWORD(WINAPI* SymSetOptionsFn)(DWORD);
 
 StackWalk64Fn g_stackWalk = nullptr;
 SymFunctionTableAccess64Fn g_fnTable = nullptr;
 SymGetModuleBase64Fn g_modBase = nullptr;
+SymRefreshModuleListFn g_symRefresh = nullptr;
 std::atomic<int> g_armed{0};
 int g_first = 6000;
 int g_second = 0;
+
+struct StackSnapshot {
+    DWORD64 base = 0;
+    std::size_t size = 0;
+    std::uint8_t data[64 * 1024]{};
+};
+thread_local const StackSnapshot* g_activeSnapshot = nullptr;
+
+// 在目标线程挂起期间只做无锁、无堆内存的栈字节快照，绝不调用 dbghelp/Log。
+std::size_t CopyStackSnapshot(DWORD64 rsp, std::uint8_t* dst, std::size_t cap) noexcept
+{
+    if (!rsp || !dst || cap == 0) return 0;
+    std::size_t copied = 0;
+    while (copied < cap) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        const std::uintptr_t cur = static_cast<std::uintptr_t>(rsp) + copied;
+        if (!::VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi))) break;
+        const DWORD prot = mbi.Protect & 0xFF;
+        const bool readable = mbi.State == MEM_COMMIT &&
+                              !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+                              (prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+                               prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE ||
+                               prot == PAGE_EXECUTE_WRITECOPY);
+        if (!readable) break;
+        const std::uintptr_t regionEnd = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        std::size_t chunk = regionEnd > cur ? (regionEnd - cur) : 0;
+        if (chunk == 0) break;
+        if (chunk > cap - copied) chunk = cap - copied;
+#ifdef _MSC_VER
+        __try {
+            std::memcpy(dst + copied, reinterpret_cast<const void*>(cur), chunk);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            break;
+        }
+#else
+        std::memcpy(dst + copied, reinterpret_cast<const void*>(cur), chunk);
+#endif
+        copied += chunk;
+    }
+    return copied;
+}
+
+BOOL CALLBACK ReadSnapshotMemory(HANDLE, DWORD64 addr, PVOID buf, DWORD size, LPDWORD bytesRead)
+{
+    if (bytesRead) *bytesRead = 0;
+    const StackSnapshot* snap = g_activeSnapshot;
+    if (!snap || !buf || size == 0) return FALSE;
+    if (addr < snap->base || addr >= snap->base + snap->size) return FALSE;
+    const std::size_t off = static_cast<std::size_t>(addr - snap->base);
+    if (size > snap->size - off) return FALSE;
+    std::memcpy(buf, snap->data + off, size);
+    if (bytesRead) *bytesRead = size;
+    return TRUE;
+}
 
 // 写一行「模块+偏移」：地址落在哪个模块里、距模块基址多远。
 // 有偏移就能拿同一台机器上的 dll 去对照（RVA 不随 ASLR 变），不用符号也够定位。
@@ -74,34 +131,16 @@ void DumpOne(DWORD tid, bool self)
         Log("hangdump:   挂不起这个线程（%lu）", ::GetLastError());
         return;
     }
-    uintptr_t addrs[26] = {};
-    int n = 0;
+    static StackSnapshot snap{};
+    snap.base = 0;
+    snap.size = 0;
     bool got = false;
     CONTEXT ctx{};
     ctx.ContextFlags = CONTEXT_FULL;
     if (::GetThreadContext(t, &ctx)) {
         got = true;
-        addrs[n++] = static_cast<uintptr_t>(ctx.Rip);
-        if (g_stackWalk && g_fnTable && g_modBase) {
-            STACKFRAME64 f{};
-            f.AddrPC.Offset = ctx.Rip;
-            f.AddrPC.Mode = AddrModeFlat;
-            f.AddrStack.Offset = ctx.Rsp;
-            f.AddrStack.Mode = AddrModeFlat;
-            // x64 的 unwind 信息里没有 frame pointer，约定用 RIP 当 frame
-            f.AddrFrame.Offset = ctx.Rip;
-            f.AddrFrame.Mode = AddrModeFlat;
-            while (n < (int)(sizeof(addrs) / sizeof(addrs[0]))) {
-                if (!g_stackWalk(IMAGE_FILE_MACHINE_AMD64, ::GetCurrentProcess(), t, &f, &ctx, nullptr, g_fnTable,
-                                 g_modBase, nullptr))
-                    break;
-                if (!f.AddrPC.Offset) break;
-                // AddrFrame 用 RIP 顶替，第一帧会和 #0 重复，跳过
-                if (n > 0 && addrs[n - 1] == static_cast<uintptr_t>(f.AddrPC.Offset)) continue;
-                addrs[n++] = static_cast<uintptr_t>(f.AddrPC.Offset);
-                if (n > 3 && f.AddrPC.Offset == f.AddrReturn.Offset) break;   // 栈顶自环，别死循环
-            }
-        }
+        snap.base = ctx.Rsp;
+        snap.size = CopyStackSnapshot(ctx.Rsp, snap.data, sizeof(snap.data));
     }
     const DWORD err = got ? 0 : ::GetLastError();
     ::ResumeThread(t);
@@ -110,12 +149,37 @@ void DumpOne(DWORD tid, bool self)
         Log("hangdump:   读不到上下文（%lu）", err);
         return;
     }
+    uintptr_t addrs[26] = {};
+    int n = 0;
+    addrs[n++] = static_cast<uintptr_t>(ctx.Rip);
+    // 线程已恢复运行后再走 StackWalk64，从本地栈快照离线回溯，避免挂起期间撞堆锁/loader lock 死锁。
+    if (g_stackWalk && g_fnTable && g_modBase && snap.size >= 8) {
+        STACKFRAME64 f{};
+        f.AddrPC.Offset = ctx.Rip;
+        f.AddrPC.Mode = AddrModeFlat;
+        f.AddrStack.Offset = ctx.Rsp;
+        f.AddrStack.Mode = AddrModeFlat;
+        f.AddrFrame.Offset = ctx.Rbp;
+        f.AddrFrame.Mode = AddrModeFlat;
+        g_activeSnapshot = &snap;
+        while (n < (int)(sizeof(addrs) / sizeof(addrs[0]))) {
+            if (!g_stackWalk(IMAGE_FILE_MACHINE_AMD64, ::GetCurrentProcess(), nullptr, &f, &ctx,
+                             ReadSnapshotMemory, g_fnTable, g_modBase, nullptr))
+                break;
+            if (!f.AddrPC.Offset) break;
+            if (n > 0 && addrs[n - 1] == static_cast<uintptr_t>(f.AddrPC.Offset)) continue;
+            addrs[n++] = static_cast<uintptr_t>(f.AddrPC.Offset);
+            if (n > 3 && f.AddrPC.Offset == f.AddrReturn.Offset) break;   // 栈顶自环，别死循环
+        }
+        g_activeSnapshot = nullptr;
+    }
     for (int i = 0; i < n; ++i)
         Describe(i == 0 ? "hangdump:   rip" : "hangdump:     ", (unsigned)i, static_cast<DWORD64>(addrs[i]));
 }
 
 void DumpAll(const char* why)
 {
+    if (g_symRefresh) g_symRefresh(::GetCurrentProcess());
     Log("hangdump: %s —— 进程还在，抓所有线程的调用栈", why);
     const DWORD self = ::GetCurrentThreadId();
     const DWORD pid = ::GetCurrentProcessId();
@@ -164,6 +228,7 @@ void Init()
     g_stackWalk = (StackWalk64Fn)::GetProcAddress(m, "StackWalk64");
     g_fnTable = (SymFunctionTableAccess64Fn)::GetProcAddress(m, "SymFunctionTableAccess64");
     g_modBase = (SymGetModuleBase64Fn)::GetProcAddress(m, "SymGetModuleBase64");
+    g_symRefresh = (SymRefreshModuleListFn)::GetProcAddress(m, "SymRefreshModuleList");
     auto symInit = (SymInitializeFn)::GetProcAddress(m, "SymInitialize");
     auto symOptions = (SymSetOptionsFn)::GetProcAddress(m, "SymSetOptions");
     if (symOptions) symOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_NO_PROMPTS);

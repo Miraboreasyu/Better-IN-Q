@@ -48,11 +48,12 @@ void LogInit(const std::wstring& path)
 
 void Log(const char* fmt, ...)
 {
-    char body[1024];
+    char body[1024] = {};
     va_list ap;
     va_start(ap, fmt);
-    std::vsnprintf(body, sizeof(body), fmt, ap);
+    const int fn = std::vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
+    if (fn < 0) std::snprintf(body, sizeof(body), "(format error)");
     SYSTEMTIME st;
     ::GetLocalTime(&st);
     char line[1100];

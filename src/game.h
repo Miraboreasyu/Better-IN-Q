@@ -78,17 +78,47 @@ inline bool Writable(std::uintptr_t a, std::size_t n)
     return a >= base && n <= end - a;
 }
 
+inline bool SafeCopyRead(std::uintptr_t a, void* dst, std::size_t n) noexcept
+{
+    if (!Readable(a, n)) return false;
+#ifdef _MSC_VER
+    __try {
+        std::memcpy(dst, reinterpret_cast<const void*>(a), n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    std::memcpy(dst, reinterpret_cast<const void*>(a), n);
+    return true;
+#endif
+}
+
+inline bool SafeCopyWrite(std::uintptr_t a, const void* src, std::size_t n) noexcept
+{
+    if (!Writable(a, n)) return false;
+#ifdef _MSC_VER
+    __try {
+        std::memcpy(reinterpret_cast<void*>(a), src, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    std::memcpy(reinterpret_cast<void*>(a), src, n);
+    return true;
+#endif
+}
+
 template <class T> inline T Rd(std::uintptr_t a)
 {
     T v{};
-    if (Readable(a, sizeof(T))) std::memcpy(&v, reinterpret_cast<const void*>(a), sizeof(T));
+    if (!SafeCopyRead(a, &v, sizeof(T))) v = T{};
     return v;
 }
 template <class T> inline bool Wr(std::uintptr_t a, T v)
 {
-    if (!Writable(a, sizeof(T))) return false;
-    std::memcpy(reinterpret_cast<void*>(a), &v, sizeof(T));
-    return true;
+    return SafeCopyWrite(a, &v, sizeof(T));
 }
 inline std::uintptr_t P(std::uintptr_t a) { return Rd<std::uintptr_t>(a); }
 

@@ -200,6 +200,48 @@ int main()
     CHECK(t3() == 5 && g_t3calls == 3 && g_flag == 3 && g_gateInflight == 0,
           "flag=3 → 照常调用，闸门计数归零");
 
+    // ---- 3b：回归 C2 —— enabled/inflight 指针低字节含 0x74 0x00 时不得破坏指针 ----
+    {
+        auto* page = static_cast<std::uint8_t*>(
+            ::VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        CHECK(page != nullptr, "分配 64KB 对齐页构造 0x0074 指针");
+        if (page) {
+            // 64KB 对齐页 + 0x0074 的地址小端低两字节固定为 74 00
+            auto* trickyEnabled = reinterpret_cast<volatile std::int32_t*>(page + 0x0074);
+            auto* trickyInflight = reinterpret_cast<volatile std::int32_t*>(page + 0x0078);
+            auto* trickyFlag = reinterpret_cast<volatile std::int32_t*>(page + 0x007C);
+            *trickyEnabled = 0;
+            *trickyInflight = 0;
+            *trickyFlag = 2;
+            hook::Emitter fn;
+            fn.b({0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3}); // mov eax, 42; ret
+            const std::uintptr_t targetFn = hook::Commit(fn);
+            hook::Emitter site;
+            site.b({0x48, 0x83, 0xEC, 0x28});           // sub rsp, 0x28
+            const std::size_t callOff = site.bytes().size();
+            site.b({0xE8, 0x00, 0x00, 0x00, 0x00});     // call targetFn (patched below)
+            site.b({0x48, 0x83, 0xC4, 0x28, 0xC3});     // add rsp, 0x28; ret
+            const std::uintptr_t wrapper = hook::Commit(site);
+            CHECK(targetFn && wrapper, "在 arena 内构造 CallGate 回归目标");
+            if (targetFn && wrapper) {
+                const std::uintptr_t callSite = wrapper + callOff;
+                const std::int32_t rel = static_cast<std::int32_t>(targetFn - (callSite + 5));
+                CHECK(hook::WriteMem(callSite + 1, &rel, 4), "写入初始 call rel32");
+                CHECK(hook::InstallCallGate(callSite, trickyFlag, 2, 3, trickyEnabled, trickyInflight),
+                      "enabled 含 0x74 0x00 时 InstallCallGate 成功");
+                using Fn = int (*)();
+                const int v0 = reinterpret_cast<Fn>(wrapper)();
+                CHECK(v0 == 42 && *trickyFlag == 2 && *trickyInflight == 0,
+                      "disabled + 0x0074 地址不崩且正常执行原目标");
+                *trickyEnabled = 1;
+                (void)reinterpret_cast<Fn>(wrapper)();
+                CHECK(*trickyFlag == 3 && *trickyInflight == 0,
+                      "enabled + 0x0074 地址正常跳过并推进 flag");
+            }
+            ::VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
     // ---- 4：MantleLoad 修复 —— rsi==0 直接 ret ----
     CHECK(t4_with_rsi(1) == 7 && t4_with_rsi(0) == 7, "t4 挂钩前两种 rsi 都执行函数体");
     hook::Emitter e;

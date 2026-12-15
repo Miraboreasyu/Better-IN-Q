@@ -157,6 +157,8 @@ bool InstallCallGate(std::uintptr_t site, volatile std::int32_t* flag,
     if (skipWhen < -128 || skipWhen > 127) return false;
 
     Emitter e(160);
+    std::size_t jeDisp = 0;
+    bool hasJe = false;
     e.b({0x50});                                                         // push rax
     if (enabled) {
         e.b({0x48, 0xB8}).u64(reinterpret_cast<std::uint64_t>(inflight)); // mov rax, inflight
@@ -164,6 +166,8 @@ bool InstallCallGate(std::uintptr_t site, volatile std::int32_t* flag,
         e.b({0x48, 0xB8}).u64(reinterpret_cast<std::uint64_t>(enabled));  // mov rax, enabled
         e.b({0x83, 0x38, 0x00});                                        // cmp dword [rax], 0
         e.b({0x74, 0x00});                                               // je inactive（稍后补 rel8）
+        jeDisp = e.bytes().size() - 1;
+        hasJe = true;
     }
     e.b({0x48, 0xB8}).u64(reinterpret_cast<std::uint64_t>(flag));        // mov rax, flag
     e.b({0x83, 0x38, std::uint8_t(skipWhen)});                           // cmp dword [rax], skipWhen
@@ -195,11 +199,7 @@ bool InstallCallGate(std::uintptr_t site, volatile std::int32_t* flag,
 
         std::vector<std::uint8_t> bytes = e.bytes();
         const std::size_t inactive = bytes.size();
-        std::size_t jeDisp = bytes.size();
-        for (std::size_t i = 0; i + 1 < bytes.size(); ++i) {
-            if (bytes[i] == 0x74 && bytes[i + 1] == 0x00) { jeDisp = i + 1; break; }
-        }
-        if (jeDisp == bytes.size()) return false;
+        if (!hasJe || jeDisp >= bytes.size()) return false;
         const std::size_t afterJe = jeDisp + 1;
         if (inactive - afterJe > 127) return false;
         bytes[jeDisp] = static_cast<std::uint8_t>(inactive - afterJe);
@@ -244,8 +244,15 @@ std::vector<std::uintptr_t> FindAll(std::uintptr_t begin, std::size_t len, const
 int ReplaceModulePointers(std::uintptr_t base, void* oldPtr, void* newPtr, const void* skipLo, const void* skipHi,
                           std::string* where)
 {
+    if (!base || !oldPtr || !newPtr) return 0;
+    MEMORY_BASIC_INFORMATION hdrMbi{};
+    if (!::VirtualQuery(reinterpret_cast<LPCVOID>(base), &hdrMbi, sizeof(hdrMbi)) ||
+        hdrMbi.State != MEM_COMMIT || (hdrMbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return 0;
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x100000) return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<std::uintptr_t>(dos->e_lfanew));
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
     const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
     int n = 0;
     for (WORD k = 0; k < nt->FileHeader.NumberOfSections; ++k) {
@@ -268,7 +275,11 @@ int ReplaceModulePointers(std::uintptr_t base, void* oldPtr, void* newPtr, const
                     if (*slot != oldPtr) continue;
                     if (skipLo && reinterpret_cast<const void*>(slot) >= skipLo && reinterpret_cast<const void*>(slot) < skipHi)
                         continue;
-                    WriteMem(reinterpret_cast<std::uintptr_t>(slot), &newPtr, sizeof(newPtr));
+                    DWORD oldProt = 0;
+                    if (!::VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProt)) continue;
+                    ::InterlockedExchangePointer(slot, newPtr);
+                    DWORD unused = 0;
+                    ::VirtualProtect(slot, sizeof(void*), oldProt, &unused);
                     if (where) {
                         char buf[32];
                         std::snprintf(buf, sizeof(buf), "%.8s+%zx ", reinterpret_cast<const char*>(sec[k].Name),
