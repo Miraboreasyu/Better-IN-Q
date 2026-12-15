@@ -17,7 +17,7 @@ Better-IN-Q 包含覆盖逻辑、Hook、配置、C ABI 与图形/输入拦截的
 | 轨道 | 运行环境 | 触发方式 | 验证范围 |
 | :--- | :--- | :--- | :--- |
 | **轨道 1：无头 / 锁屏回归** | 任何环境（锁屏、SSH/后台、CI 均可） | 自动探测桌面锁定，或显式传入 `--headless` / `BETTERINQ_HEADLESS=1` | 状态机、配置、Hook、假 IMM/光标桩、`IDXGISwapChain3` 离屏 WARP 虚表与覆盖层渲染链路（全套 27/27 通过） |
-| **轨道 2：真桌面 / 虚拟机验收** | 常驻解锁的物理桌面或 Hyper-V GPU-P 虚拟机 Session 1 | **不设置** `--headless` 与 `BETTERINQ_HEADLESS`，直接在交互桌面运行 5 项测试 `.exe` | 真实硬件 D3D11/D3D12 交换链、`ResizeBuffers` 重建、真实 Win32 光标与 `IMM32` 生命周期（零跳过、零无头回退） |
+| **轨道 2：真桌面 / 虚拟机验收** | 常驻解锁的物理桌面或 Hyper-V GPU-P 虚拟机 Session 1 | **不设置** `--headless` 与 `BETTERINQ_HEADLESS`，直接在交互桌面运行 5 项测试 `.exe` | 真实窗口化 D3D11/D3D12 交换链（`overlay_test` 用硬件 D3D11，`overlay_dx12_test` 用 WARP D3D12）、`ResizeBuffers` 重建、真实 Win32 光标与 `IMM32` 生命周期（零跳过、零无头回退） |
 
 ---
 
@@ -84,7 +84,7 @@ out\overlay_dx12_test.exe out
 验收要求：
 - 退出码全部为 `0`；
 - 输出中**不得出现**回退日志（如 `live cursor smoke skipped`、`live Win32 IMM pass skipped` 或无头/离屏交换链回退提示）；
-- `overlay_test` 与 `overlay_dx12_test` 需基于真实硬件 D3D11/D3D12 交换链完成 `1080p` / `720p` `ResizeBuffers` 重建、像素回读及真渲染 PNG 截图导出。
+- `overlay_test` 基于真实硬件 D3D11 交换链、`overlay_dx12_test` 基于 WARP D3D12 设备与真实窗口化交换链，完成 `1080p` / `720p` `ResizeBuffers` 重建、像素回读及真渲染 PNG 截图导出。
 
 ### 3.3 宿主机仍建议复核的边界
 

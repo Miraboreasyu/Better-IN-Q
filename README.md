@@ -34,7 +34,7 @@ Better-IN-Q 只在界面、bug 修复和使用体验上做了优化，没有参�
 - 配置分两份：`BetterINQ.ini` 放所有存档共用的设置（面板、快捷键、语言、HDR、`[Debug]`）；
   `profiles\<SteamID>_<档位>.ini` 只放套装和猫饭——换 Steam 账号或换存档时，这两样自动跟着换，面板设置不动
 - 设置页可导出 / 导入 `.biq` 备份：包含全局设置及本机当前账号的三个存档位套装、猫饭，不含账号绑定；导入需确认，覆盖前自动备份，不立即套用装备、猫饭或任务。
-- 存档位在加载角色后自动识别（1 / 2 / 3）；文件名里的 `<SteamID>` 就是账号，换账号、换档都不会串
+- 存档位在加载角色后自动识别（1 / 2 / 3），设置页的三个存档位按钮仅为状态指示、不能手动切换；文件名里的 `<SteamID>` 就是账号，换账号、换档都不会串
 - 游戏内面板（默认键盘 Insert 或手柄 LB+LT+X；设置页可修改）：换任务（任务名中/英/日都能搜，还认中文拼音、拼音首字母、
   日文假名和罗马音，比如 `hei long` / `hl` / `でんせつ` / `densetsu` 都能搜到「传说中的黑龙」）、换套装、换猫饭、设置
 - 输入法：面板里的输入框能直接用系统的中文 / 日文输入法打字（光标进输入框才打开，
@@ -49,20 +49,22 @@ Better-IN-Q 只在界面、bug 修复和使用体验上做了优化，没有参�
   `GetCursorPos` 这类函数，DirectInput 的键盘/鼠标再从设备虚表上截一道；DirectInput 这条不自己建设备，
   而是接住游戏建好的设备（自己建会让进程多一路输入通道，反而拖慢整机键鼠），鼠标可以自由点面板。
   还是漏的话看日志里「面板关掉：游戏读输入」那一行，三个计数全是 0 就说明游戏走的是别的路
-- 界面有 **中文 / English / 日本語** 三套：设置页第一行切换，或 ini 里写 `Language=zh|en|ja|auto`（默认 `zh`，`auto` 跟系统界面语言走）。任务名、猫饭技能名、套装摘要这些也跟着变；套装名和道具套装名是你存档里的原文，不翻
+- 界面有 **中文 / English / 日本語** 三套：可在设置页切换，或 ini 里写 `Language=zh|en|ja|auto`（默认 `zh`，`auto` 跟系统界面语言走）。任务名、猫饭技能名、套装摘要这些也跟着变；套装名和道具套装名是你存档里的原文，不翻
 - 能直接导入原版 IN-Q 的 config.txt（设置页点按钮，面板里自己选文件）：**整体覆盖**，不跟现有合并——
   全套名、装备套装名、道具套装名、联动快捷栏、任务 ID、猫饭（`Meal=0` 是「体力+50,耐力+50」、`Meal=1` 是
   「猫饭无效」；`Status UP` 是字节偏移，4 / 8 / 12 对应攻击 / 防御 / 属性耐性，原版只有「（大）」一档；
   三个技能一起带）、界面语言、Reset / Accept only 一起搬过来；
   原版的手柄快捷键不搬（原版没有面板，面板组合请在插件设置页自行录制）。第一次运行且还没有全套时，会自动在 ini 同层和上一层找一次 config.txt
 - 相比原版 IN-Q：做成插件，不再有「开游戏检测不到」；修了道具套装排过序后套错的问题；修了黑龙开局脱衣装
-- 可选外部自动化 C ABI v1（[`include/betterinq_api.h`](include/betterinq_api.h)）：通过导出函数 `BetterINQ_AcquireApi` / `BetterINQ_IsInstalled` 向白名单同进程插件开放状态查询、会话配置、装备/猫饭/道具请求及重开/只重置指令。`BetterINQ.ini` 中 `[Api]`（`Enabled` / `Whitelist`）默认关闭，且不随 `.biq` 便携备份导出/导入
+- 可选外部自动化 C ABI v1（[`include/betterinq_api.h`](include/betterinq_api.h)）：导出 `BetterINQ_AcquireApi` / `BetterINQ_IsInstalled`，接口统一使用 `BETTERINQ_CALL`（MSVC / MinGW 为 `__cdecl`）；`BetterINQ_IsInstalled()` 返回 `TRUE`。调用方调用 `AcquireApi` / `GetStatus` / `GetCommandStatus` 前应清零输出结构体，或填好 `structSize = sizeof(*out)`；`AcquireApi` 先校验 `apiVersion` 与 `structSize` 再清零输出表，校验同进程模块白名单并签发会话（会话期间固定 DLL，关闭或进程退出时排空在途调用）。状态查询返回已发布快照；会话配置覆盖与持久化，以及重开 / 只重置 / 应用套装 / 补满道具 / 取消待办等指令异步入队，受装载态与安全门控约束（卸载态下普通命令返回 `BETTERINQ_ERR_DORMANT`，`CancelPending` 不受该限制）。`BetterINQ.ini` 的 `[Api]`（`Enabled` / `Whitelist`）默认关闭且白名单为空，不随 `.biq` 便携备份导出；导入 `.biq` 时保留本机 `[Api]` 设置
 
 ## 安装（玩家）
 
 1. 先装好 Stracker's Loader（游戏根目录要有 `dinput8.dll` 和 `loader.dll`）。
-2. 下载 Release 里的 `Better-IN-Q vX.Y.Z.zip`，用狩技 MOD 盒子安装，或者直接解压到游戏根目录。
-3. 进游戏，回到据点时聊天框出现「Better-IN-Q x.y.z 已就绪」就装好了。
+2. 下载 Release 里的 `Better-IN-Q v0.7.5.1.zip`，用狩技 MOD 盒子安装，或者直接解压到游戏根目录。
+3. 进游戏，回到据点时聊天框出现「Better-IN-Q 0.7.5.1 已就绪」就装好了。
+
+卸载：删除 `nativePC\plugins\BetterINQ.dll` 即可（配置和日志在 `nativePC\plugins\BetterINQ\`，不需要可一并删除）。
 
 设置会自动存到 `nativePC\plugins\BetterINQ\BetterINQ.ini`，日志在同目录的 `BetterINQ.log`。
 ini 里 `Language=` 一栏管界面语言（`zh` / `en` / `ja`，`auto` 或留空 = 跟系统界面语言）。
@@ -95,7 +97,7 @@ ini 里 `Language=` 一栏管界面语言（`zh` / `en` / `ja`，`auto` 或留�
 powershell -ExecutionPolicy Bypass -File build.ps1            # 编译 + 跑全部测试（默认 all）
 powershell -ExecutionPolicy Bypass -File build.ps1 dll        # 只编 out\BetterINQ.dll
 powershell -ExecutionPolicy Bypass -File build.ps1 test       # 只跑测试
-powershell -ExecutionPolicy Bypass -File install.ps1          # 装进游戏目录（-Game 指定别的路径，-Uninstall 卸载）
+powershell -ExecutionPolicy Bypass -File install.ps1          # 装进游戏目录（-Game 指定别的路径，-Uninstall 只删 DLL、保留配置和日志）
 py -3 tools/make_zip.py                                       # 打发布包
 ```
 
@@ -103,22 +105,22 @@ py -3 tools/make_zip.py                                       # 打发布包
 
 `build.ps1 all` 会编译并运行全部 **27 项单元测试**（含 `api_test` 与桌面/覆盖层回归）。在 Windows 锁屏或无头环境下，5 项桌面交互测试（`cursor_test`、`ime_test`、`window_chain_test`、`overlay_test`、`overlay_dx12_test`）会自动切换至假后端及离屏 WARP 交换链桩完成回归（也可通过 `--headless` 或环境变量 `BETTERINQ_HEADLESS=1` 强制启用）。
 
-若需在宿主机锁屏期间验证**非无头真硬件 DX11/DX12 交换链、真 Win32 光标与 IMM32**，可配合常驻解锁的 Hyper-V GPU-P 虚拟机桌面（Session 1）执行真桌面验收；详见 [`docs/testing.md`](docs/testing.md)。
+若需在宿主机锁屏期间验证**非无头真桌面路径（硬件 D3D11 / WARP D3D12 交换链、真 Win32 光标与 IMM32）**，可配合常驻解锁的 Hyper-V GPU-P 虚拟机桌面（Session 1）执行真桌面验收；详见 [`docs/testing.md`](docs/testing.md)。
 
 产物 `out\BetterINQ.dll`。`/MT` 静态链接 CRT，**运行游戏时也不依赖任何第三方运行库** ——
-`dumpbin /dependents` 只看到 `d3d11 / dxgi / D3DCOMPILER_47 / imm32 / user32 / kernel32 / shell32`
+`dumpbin /dependents` 只看到 `d3d11 / dxgi / D3DCOMPILER_47 / imm32 / user32 / kernel32 / shell32 / advapi32 / oleaut32`
 这些 Windows 自带的东西，既不需要 MinGW 的 `libstdc++-6.dll`、也不需要 VC 运行库。
 
 ### 还想用 MinGW（可选）
 
-`build.sh` / `install.sh` 原样留着，需要 [w64devkit](https://github.com/skeeto/w64devkit)（默认路径 `D:\w64devkit`）。
+`build.sh` / `install.sh` 原样留着，需要 [w64devkit](https://github.com/skeeto/w64devkit) 或其他 MinGW-w64 工具链：默认从当前 `PATH` 查找，也可用环境变量 `MINGW_BIN` 指定工具链的 `bin` 目录。`install.sh` 可用 `MHW_GAME_DIR` 或第一个位置参数指定游戏目录，`sh install.sh uninstall` 只删除 DLL（保留配置和日志）。
 两条路编出来的 DLL 功能完全一样：`tests/hook_test.cpp` 里那四个假游戏函数桩，GCC 用文件里的 `asm(...)` 汇编，
 MSVC 走 `tests/hook_test_asm.asm`（ml64 汇编），两边摆出来的指令字节一模一样。
 
 ### MSVC 这边的几个坑
 
 - 源码是 UTF-8 **无 BOM**，必须加 `/utf-8`，否则中文按 GBK 读成乱码。
-- 链接要显式写 `user32 / gdi32 / shell32`：MinGW 的 ld 会默认带上，MSVC 不会。
+- 链接要显式列出系统库（见 `build.ps1` 的 `$WinLibs` / `$D3D11`）：MinGW 的 ld 会默认带上，MSVC 不会。
 - `hook_test` 链接加了 `/OPT:NOICF`：MSVC 默认把机器码完全相同的函数折叠成同一个地址
   （`RpA(){return 1;}` 和 `VfA(){return 1;}` 会撞上），测试的「数据段里只有一处指针」就不成立了。
 - `build.ps1` / `install.ps1` 是 **UTF-8 带 BOM**：Windows PowerShell 5.1 读无 BOM 的 .ps1 会按 GBK 解，

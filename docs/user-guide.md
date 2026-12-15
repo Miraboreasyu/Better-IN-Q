@@ -1,21 +1,21 @@
 # Better-IN-Q User Guide
 
 A quick quest-restart tool for Monster Hunter: World Iceborne (15.23.00), shipped as an in-game
-plugin: it is loaded with the game, and `Insert` opens the panel.
+plugin: it is loaded with the game, and `Insert` (or gamepad `LB+LT+X`) opens the panel.
 
 ## Install
 
 1. Install Stracker's Loader first: `dinput8.dll` and `loader.dll` must be in the game folder.
    Mod managers only copy files; without the loader the plugin is never loaded.
 2. Merge the `nativePC` folder from the archive into the game folder.
-3. Start the game; when you are back at a hub, the chat box shows "Better-IN-Q 0.7.5 已就绪".
+3. Start the game; when you are back at a hub, the chat box shows "Better-IN-Q 0.7.5.1 已就绪".
 
 Uninstall: delete `nativePC\plugins\BetterINQ.dll` (settings and logs live under `nativePC\plugins\BetterINQ\` and can also be removed if no longer needed).
 Do not run the original IN-Q.exe at the same time.
 
 ## Settings backup and restore
 
-Settings offers **Export settings** and **Import settings**. A `.biq` backup includes shared settings and the current local account's loadouts and meals for slots 1–3, without account identity. Exports go to the configuration directory's `backups` folder. Import asks for confirmation and creates a recovery backup before replacing files; it keeps the local account and current slot unchanged. Import clears active selections and does not automatically equip, eat, or accept a quest. Startup-only options still require a game restart.
+Settings offers **Export backup** and **Import backup**. A `.biq` backup includes shared settings and the current local account's loadouts and meals for slots 1–3, without account identity. Exports go to the configuration directory's `backups` folder. Import asks for confirmation and creates a recovery backup before replacing files; it keeps the local account and current slot unchanged. Import clears active selections and does not automatically equip, eat, or accept a quest. Startup-only options still require a game restart.
 
 ## First launch
 
@@ -78,8 +78,10 @@ page says so and the rows here can only be edited — the loadout's meal wins.
 - Language: 中文 / English / 日本語 (defaults to `zh`; set `Language=auto` in `BetterINQ.ini` to follow system language)
 - Restart mode: restart directly / reset and re-accept at the hub / accept only, do not depart
 - Wingdrake start, shorter transition fades, panel opacity
-- Four hotkey rows: restart / open panel / reset only / refill. Select a cell with A or a click, then
-  press the key you want; pressing gamepad `X` or keyboard `Esc` clears the cell
+- Four hotkey rows: restart / open panel / reset only / refill. Defaults: restart `LT+RT+L3+R3` or `Delete`,
+  open panel `LB+LT+X` or `Insert`, reset only `LB+RB+L3+R3` or `Home`, refill `F6` (disabled by default;
+  enable **Allow the refill hotkey** to use it). Select a cell with A or a click, then press the key you want;
+  pressing gamepad `X` or keyboard `Esc` clears the cell
 - Save slot: automatically detected from the loaded character (1 / 2 / 3)
 
 ## Reset only
@@ -90,7 +92,7 @@ from the home page button or customized in Settings).
 
 ## Importing from the original IN-Q
 
-Open Settings and click "Import from IN-Q" at the bottom, then pick the `config.txt` of the
+Open Settings and click "Choose config.txt…" under "Import from the original IN-Q" at the bottom, then pick the `config.txt` of the
 original IN-Q. The browser starts in the game folder; ".." goes up one level.
 
 The import replaces everything and brings over loadout names, equipment sets, item sets, radial
@@ -103,7 +105,7 @@ loadouts and meals:
 - both the Steam account and the active save slot (1 / 2 / 3) are detected automatically after loading a character.
 
 Switching only swaps loadouts and meals; panel settings, hotkeys and language always follow you.
-Clicking the current slot does nothing.
+The 1 / 2 / 3 slot buttons are status indicators only and cannot switch profiles manually; the slot follows the loaded character automatically.
 
 ## HDR displays
 
