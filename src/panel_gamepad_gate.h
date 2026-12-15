@@ -18,7 +18,13 @@ public:
         for (bool& blocked : blocked_) blocked = false;
     }
 
-    void Filter(ImGuiContext& context)
+    bool HasBlocked() const
+    {
+        for (bool b : blocked_) if (b) return true;
+        return false;
+    }
+
+    void Filter(ImGuiContext& context, bool packetUnchanged = false)
     {
         if (armed_) {
             for (int key = ImGuiKey_GamepadStart; key <= ImGuiKey_GamepadRStickDown; ++key) {
@@ -49,11 +55,10 @@ public:
             }
         }
         lastEvent_ = newest;
-        // Win32 backend polls every gamepad key each frame. While gated, ImGui's
-        // latest state is false, so held=true always produces a new event. A
-        // release may be deduplicated by AddKeyAnalogEvent(false): no fresh down
-        // therefore also proves release (or disconnect), not a permanent block.
-        if (!armed_) {
+        // Win32 backend skips polling when XInput dwPacketNumber is unchanged.
+        // Only treat absence of a fresh down event as physical release when
+        // the backend actually polled a new packet (or disconnected).
+        if (!armed_ && !packetUnchanged) {
             for (int i = 0; i < IM_ARRAYSIZE(blocked_); ++i)
                 if (!polledDown[i]) blocked_[i] = false;
         }

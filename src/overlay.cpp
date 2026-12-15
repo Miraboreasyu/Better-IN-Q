@@ -10,6 +10,7 @@
 #include "ime_candidates.h"
 
 #include <windows.h>
+#include <xinput.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -55,8 +56,34 @@ unsigned long long g_seenOpenGeneration = 0;   // render-thread only
 bool g_wasOpen = false;
 bool PanelOpen() { return (g_openState.load() & 1) != 0; }
 PanelGamepadReleaseGate g_panelGamepadGate;
+bool g_hasGatePacket = false;
+DWORD g_lastGatePacket = 0;
+
+bool IsGamepadPacketUnchanged()
+{
+    typedef DWORD(WINAPI* XInputGetStateFn)(DWORD, XINPUT_STATE*);
+    static XInputGetStateFn fn = []() -> XInputGetStateFn {
+        static const wchar_t* const kDlls[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
+        for (const wchar_t* d : kDlls) {
+            HMODULE m = ::GetModuleHandleW(d);
+            if (!m) m = ::LoadLibraryW(d);
+            if (!m) continue;
+            if (auto p = reinterpret_cast<XInputGetStateFn>(::GetProcAddress(m, "XInputGetState"))) return p;
+        }
+        return nullptr;
+    }();
+    if (!fn) { g_hasGatePacket = false; return false; }
+    XINPUT_STATE st{};
+    if (fn(0, &st) != ERROR_SUCCESS) { g_hasGatePacket = false; return false; }
+    const bool unchanged = g_hasGatePacket && st.dwPacketNumber == g_lastGatePacket;
+    g_hasGatePacket = true;
+    g_lastGatePacket = st.dwPacketNumber;
+    return unchanged;
+}
 std::atomic<bool> g_inited{false};
 Api g_api = kNone;
+bool g_win32Inited = false;
+bool g_backendInited = false;
 std::atomic<bool> g_failed{false};
 std::atomic<unsigned long long> g_openAt{0};   // 这次打开面板的时间（还没初始化成功时，用来判断要不要放弃）
 IDXGISwapChain* g_sc = nullptr;                // 游戏的交换链（只比指针，不持有引用）
@@ -656,19 +683,6 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
                 (unsigned)msg, nest);
         return ::DefWindowProcW(h, msg, w, l);
     }
-    if (g_wndDepth > 10) {
-        // 最后一道闸：链条已经绕回我们十次，再往下只会有更多递归。
-        if (g_wndDepth == 11)
-            Log("wnd: 窗口过程重入 11 次（消息 0x%04X），直接交回系统", (unsigned)msg);
-        return ::DefWindowProcW(h, msg, w, l);
-    }
-    if (g_wndDepth > 8) {
-        // 先绕开中间那层，直接把消息送到游戏自己的窗口过程。
-        if (g_wndDepth == 9)
-            Log("wnd: 窗口过程重入 9 次（消息 0x%04X），改为跳过中间层", (unsigned)msg);
-        if (previous && previous != WndProc) return ::CallWindowProcW(previous, h, msg, w, l);
-        return ::DefWindowProcW(h, msg, w, l);
-    }
     if (msg == WM_NCDESTROY) {
         if (h == g_hwnd.load()) {
             g_openState.fetch_and(~1ULL);
@@ -677,7 +691,22 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
             ++g_imeGeneration;
         }
         ImeOffWindowThread(h);
+        if (g_wndDepth > 10) return ::DefWindowProcW(h, msg, w, l);
         return ForwardToGame(h, msg, w, l, previous);
+    }
+    if (g_wndDepth > 10) {
+        // 最后一道闸：链条已经绕回我们十次，再往下只会有更多递归。
+        if (g_wndDepth == 11)
+            Log("wnd: 窗口过程重入 11 次（消息 0x%04X），直接交回系统", (unsigned)msg);
+        return ::DefWindowProcW(h, msg, w, l);
+    }
+    if (g_wndDepth > 8) {
+        // 先绕开中间那层，直接把消息送到游戏自己的类窗口过程。
+        if (g_wndDepth == 9)
+            Log("wnd: 窗口过程重入 9 次（消息 0x%04X），改为跳过中间层", (unsigned)msg);
+        if (const WNDPROC cls = ClassProc(h)) return ::CallWindowProcW(cls, h, msg, w, l);
+        if (previous && previous != WndProc) return ::CallWindowProcW(previous, h, msg, w, l);
+        return ::DefWindowProcW(h, msg, w, l);
     }
     if (h == g_hwnd.load()) SyncInputCapture(h, CurrentInputTicket());
     // 归还输入法不能依赖渲染器仍初始化，也不能等下一次 Present。
@@ -692,10 +721,13 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
     const InputTicket inputTicket = CurrentInputTicket();
     if ((inputTicket.open & 1) && g_inited.load() && !g_dead.load()) {
         const auto imeBefore = ime_candidates::Copy();
+        const bool isImeEditKey = (w == VK_RETURN || w == VK_ESCAPE || w == VK_BACK ||
+            w == VK_LEFT || w == VK_RIGHT || w == VK_UP || w == VK_DOWN ||
+            w == VK_PRIOR || w == VK_NEXT || w == VK_HOME || w == VK_END || w == VK_DELETE);
         const bool composingKey = !imeBefore.composition.empty() &&
-            (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && (w == VK_RETURN || w == VK_ESCAPE);
+            (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && isImeEditKey;
         ime_candidates::Message(h,msg,w,l);
-        if (composingKey) return 0; // select/cancel IME text, not the underlying dialog
+        if (composingKey) return 0; // edit/select/cancel IME text, not the underlying dialog
         // 输入法：自己取结果串塞进 ImGui，不交给后端（后端会再调 DefWindowProcW，
         // 结果串可能被算两遍，也不保证一定生成 WM_CHAR）
         switch (msg) {
@@ -775,6 +807,17 @@ bool PatchSlot(void** slot, void* hook, void** orig)
 // ================================================================ D3D11
 void ReleaseRtv()
 {
+    if (g_ctx && g_rtv) {
+        ID3D11RenderTargetView* cur = nullptr;
+        ID3D11DepthStencilView* dsv = nullptr;
+        g_ctx->OMGetRenderTargets(1, &cur, &dsv);
+        if (cur == g_rtv) {
+            ID3D11RenderTargetView* nullRtv = nullptr;
+            g_ctx->OMSetRenderTargets(1, &nullRtv, dsv);
+        }
+        if (cur) cur->Release();
+        if (dsv) dsv->Release();
+    }
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
 }
 
@@ -848,11 +891,27 @@ void WaitGpu12()
 {
     ID3D12CommandQueue* q = g_queue.load();
     if (!q || !g_fence) return;
-    q->Signal(g_fence, ++g_fenceVal);
-    if (g_fence->GetCompletedValue() < g_fenceVal) {
-        g_fence->SetEventOnCompletion(g_fenceVal, g_fenceEvent);
-        ::WaitForSingleObject(g_fenceEvent, 2000);
+    if (FAILED(q->Signal(g_fence, ++g_fenceVal))) return;
+    if (g_fence->GetCompletedValue() < g_fenceVal && g_fenceEvent) {
+        if (SUCCEEDED(g_fence->SetEventOnCompletion(g_fenceVal, g_fenceEvent)))
+            ::WaitForSingleObject(g_fenceEvent, 2000);
     }
+}
+
+void CleanupD3D12Objects()
+{
+    if (g_list) { g_list->Release(); g_list = nullptr; }
+    for (UINT i = 0; i < kMaxBuffers; ++i)
+        if (g_alloc[i]) { g_alloc[i]->Release(); g_alloc[i] = nullptr; }
+    if (g_fence) { g_fence->Release(); g_fence = nullptr; }
+    if (g_fenceEvent) { ::CloseHandle(g_fenceEvent); g_fenceEvent = nullptr; }
+    if (g_rtvHeap) { g_rtvHeap->Release(); g_rtvHeap = nullptr; }
+    if (g_srvHeap) { g_srvHeap->Release(); g_srvHeap = nullptr; }
+    g_srvFree.clear();
+    g_fenceVal = 0;
+    for (auto& value : g_allocFence) value = 0;
+    if (g_sc3) { g_sc3->Release(); g_sc3 = nullptr; }
+    g_dev12 = nullptr;
 }
 
 // 0 = 用不了，1 = 好了，2 = 是 D3D12 的，但还没等到游戏的命令队列
@@ -862,28 +921,31 @@ int InitD3D12Objects(IDXGISwapChain* sc, ID3D12Device* dev)
     g_wantQueueOf = dev;
     ID3D12CommandQueue* q = g_queue.load();
     if (!q) return 2;
-    if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&g_sc3))) || !g_sc3) return 0;
+    auto fail = []() { CleanupD3D12Objects(); return 0; };
+    if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&g_sc3))) || !g_sc3) return fail();
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     hd.NumDescriptors = kMaxBuffers;
-    if (FAILED(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&g_rtvHeap)))) return 0;
+    if (FAILED(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&g_rtvHeap)))) return fail();
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.NumDescriptors = 64;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&g_srvHeap)))) return 0;
+    if (FAILED(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&g_srvHeap)))) return fail();
+    g_srvFree.clear();
     for (int i = 63; i >= 0; --i) g_srvFree.push_back(i);
     g_rtvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     g_srvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&g_fence)))) return 0;
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&g_fence)))) return fail();
     g_fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_fenceEvent) return fail();
     for (UINT i = 0; i < kMaxBuffers; ++i)
         if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
-                                               reinterpret_cast<void**>(&g_alloc[i])))) return 0;
+                                               reinterpret_cast<void**>(&g_alloc[i])))) return fail();
     if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_alloc[0], nullptr, __uuidof(ID3D12GraphicsCommandList),
-                                      reinterpret_cast<void**>(&g_list)))) return 0;
+                                      reinterpret_cast<void**>(&g_list)))) return fail();
     g_list->Close();
     g_dev12 = dev;
-    // 不 AddRef：设备归游戏管，多一个引用会让它在退出到标题时死不掉          // 同上：设备归游戏管，但我们每帧都在用，得自己拿一份引用
+    // 不 AddRef：设备归游戏管，多一个引用会让它在退出到标题时死不掉
     return 1;
 }
 
@@ -891,8 +953,9 @@ void Render12(IDXGISwapChain* sc, ImDrawData* dd)
 {
     SetStage("render12");
     ID3D12CommandQueue* q = g_queue.load();
+    if (!q || !g_sc3 || !g_dev12 || !g_fence || !g_fenceEvent || !g_list) return;
     const UINT i = g_sc3->GetCurrentBackBufferIndex();
-    if (i >= kMaxBuffers) return;
+    if (i >= kMaxBuffers || !g_alloc[i]) return;
     // 每帧现拿后台缓冲、用完就放：不长期持有引用，游戏 ResizeBuffers / 重建交换链都不受影响
     ID3D12Resource* bb = nullptr;
     if (FAILED(sc->GetBuffer(i, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bb))) || !bb) return;
@@ -901,11 +964,16 @@ void Render12(IDXGISwapChain* sc, ImDrawData* dd)
     g_dev12->CreateRenderTargetView(bb, nullptr, rtv);
 
     if (g_fence->GetCompletedValue() < g_allocFence[i]) {        // 这块分配器上次的命令还没跑完
-        g_fence->SetEventOnCompletion(g_allocFence[i], g_fenceEvent);
-        ::WaitForSingleObject(g_fenceEvent, 1000);
+        if (FAILED(g_fence->SetEventOnCompletion(g_allocFence[i], g_fenceEvent)) ||
+            ::WaitForSingleObject(g_fenceEvent, 1000) != WAIT_OBJECT_0) {
+            bb->Release();
+            return;
+        }
     }
-    g_alloc[i]->Reset();
-    g_list->Reset(g_alloc[i], nullptr);
+    if (FAILED(g_alloc[i]->Reset()) || FAILED(g_list->Reset(g_alloc[i], nullptr))) {
+        bb->Release();
+        return;
+    }
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = bb;
@@ -981,9 +1049,11 @@ int InitRenderer(IDXGISwapChain* sc)
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_HasGamepad;
-    bool ok = ImGui_ImplWin32_Init(g_hwnd);
+    g_win32Inited = ImGui_ImplWin32_Init(g_hwnd);
+    bool ok = g_win32Inited;
     if (ok && g_api == kD3D11) {
         ok = ImGui_ImplDX11_Init(g_dev, g_ctx);
+        g_backendInited = ok;
     } else if (ok) {
         ImGui_ImplDX12_InitInfo info;
         info.Device = g_dev12;
@@ -995,9 +1065,43 @@ int InitRenderer(IDXGISwapChain* sc)
         info.SrvDescriptorAllocFn = SrvAlloc;
         info.SrvDescriptorFreeFn = SrvFree;
         ok = ImGui_ImplDX12_Init(&info);
+        g_backendInited = ok;
     }
+    auto rollbackInit = [&]() {
+        if (ImGui::GetCurrentContext()) {
+            if (g_backendInited) {
+                if (g_api == kD3D11) ImGui_ImplDX11_Shutdown();
+                else if (g_api == kD3D12) ImGui_ImplDX12_Shutdown();
+                g_backendInited = false;
+            }
+            if (g_win32Inited) {
+                ImGui_ImplWin32_Shutdown();
+                g_win32Inited = false;
+            }
+            ImGui::DestroyContext();
+        }
+        g_backendInited = false;
+        g_win32Inited = false;
+        ReleaseRtv();
+        if (g_list) { g_list->Release(); g_list = nullptr; }
+        for (UINT i = 0; i < kMaxBuffers; ++i)
+            if (g_alloc[i]) { g_alloc[i]->Release(); g_alloc[i] = nullptr; }
+        if (g_fence) { g_fence->Release(); g_fence = nullptr; }
+        if (g_fenceEvent) { ::CloseHandle(g_fenceEvent); g_fenceEvent = nullptr; }
+        if (g_rtvHeap) { g_rtvHeap->Release(); g_rtvHeap = nullptr; }
+        if (g_srvHeap) { g_srvHeap->Release(); g_srvHeap = nullptr; }
+        g_srvFree.clear();
+        g_fenceVal = 0;
+        for (auto& value : g_allocFence) value = 0;
+        if (g_sc3) { g_sc3->Release(); g_sc3 = nullptr; }
+        if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
+        if (g_dev) { g_dev->Release(); g_dev = nullptr; }
+        g_dev12 = nullptr;
+        g_api = kNone;
+    };
     if (!ok) {
         Log("overlay: ImGui 后端初始化失败");
+        rollbackInit();
         g_failed = true;
         return 0;
     }
@@ -1011,6 +1115,7 @@ int InitRenderer(IDXGISwapChain* sc)
         if (!prev || prev == reinterpret_cast<LONG_PTR>(WndProc) ||
             !::SetPropW(g_hwnd, kPreviousProc, reinterpret_cast<HANDLE>(prev))) {
             Log("overlay: 无法保存窗口过程，停止初始化");
+            rollbackInit();
             g_failed = true;
             return 0;
         }
@@ -1018,11 +1123,15 @@ int InitRenderer(IDXGISwapChain* sc)
         const LONG_PTR replaced = ::SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WndProc));
         if (!replaced && ::GetLastError() != 0) {
             ::RemovePropW(g_hwnd, kPreviousProc);
+            rollbackInit();
             g_failed = true;
             return 0;
         }
-        if (replaced != prev)
+        if (replaced != prev) {
             Log("overlay: WARNING: concurrent window subclass change detected during installation");
+            if (replaced && replaced != reinterpret_cast<LONG_PTR>(WndProc))
+                ::SetPropW(g_hwnd, kPreviousProc, reinterpret_cast<HANDLE>(replaced));
+        }
         char prevDesc[160]{};
         ModuleOf(reinterpret_cast<const void*>(prev), prevDesc, sizeof(prevDesc));
         char clsDesc[160]{};
@@ -1047,10 +1156,20 @@ void DropRenderer()
     g_inited = false; // Window messages must only forward while backends are torn down.
     ++g_inputEpoch; // In-flight producers cannot publish into a replacement context.
     if (g_api == kD3D12) WaitGpu12();
-    if (g_api == kD3D11) ImGui_ImplDX11_Shutdown();
-    else if (g_api == kD3D12) ImGui_ImplDX12_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
+    if (ImGui::GetCurrentContext()) {
+        if (g_backendInited) {
+            if (g_api == kD3D11) ImGui_ImplDX11_Shutdown();
+            else if (g_api == kD3D12) ImGui_ImplDX12_Shutdown();
+            g_backendInited = false;
+        }
+        if (g_win32Inited) {
+            ImGui_ImplWin32_Shutdown();
+            g_win32Inited = false;
+        }
+        ImGui::DestroyContext();
+    }
+    g_backendInited = false;
+    g_win32Inited = false;
     ReleaseRtv();
     if (g_list) { g_list->Release(); g_list = nullptr; }
     for (UINT i = 0; i < kMaxBuffers; ++i)
@@ -1066,6 +1185,8 @@ void DropRenderer()
     if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }
     g_dev12 = nullptr;
+    g_api = kNone;
+    g_bbFormat = DXGI_FORMAT_UNKNOWN;
     g_wantQueueOf = nullptr;
     g_queue = nullptr;
     g_lastScaledEvent = 0; // ImGui event IDs restart with the new context.
@@ -1087,7 +1208,18 @@ bool IsGameSwapChain(IDXGISwapChain* sc)
         ID3D11Device* dev = nullptr;
         const bool same = SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) && dev == g_dev;
         if (dev) dev->Release();
-        if (same) { g_sc = sc; ReleaseRtv(); return true; }
+        if (same) {
+            g_sc = sc;
+            g_bbFormat = d.BufferDesc.Format;
+            ReleaseRtv();
+            hdr::Detect(sc);
+            return true;
+        }
+        DropRenderer();
+        g_sc = sc;
+        g_openAt = ::GetTickCount64();
+        Log("overlay: D3D11 设备/交换链变更，等待重新初始化（格式 %d，%ux%u）", (int)d.BufferDesc.Format, d.BufferDesc.Width, d.BufferDesc.Height);
+        return false;
     } else {
         ID3D12Device* dev = nullptr;
         IDXGISwapChain3* sc3 = nullptr;
@@ -1095,10 +1227,11 @@ bool IsGameSwapChain(IDXGISwapChain* sc)
         const bool gotSc3 = SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3))) && sc3 != nullptr;
         if (gotDev && gotSc3) {
             if (dev == g_dev12 && d.BufferDesc.Format == g_bbFormat) {
-                g_sc3->Release();
+                WaitGpu12();
+                if (g_sc3) g_sc3->Release();
                 g_sc3 = sc3;
                 g_sc = sc;
-                ReleaseRtv();
+                hdr::Detect(sc);
                 dev->Release();
                 return true;
             }
@@ -1130,6 +1263,7 @@ void RenderPanel(IDXGISwapChain* sc)
     if (open && (!g_wasOpen || generation != g_seenOpenGeneration)) {
         g_seenOpenGeneration = generation;
         g_panelGamepadGate.Arm();
+        g_hasGatePacket = false;
         if (g_imeEnabled.load()) ImeRequest(true, false);
         if (g_cb.opened) g_cb.opened();
     }
@@ -1141,9 +1275,10 @@ void RenderPanel(IDXGISwapChain* sc)
     if (g_api == kD3D11) ImGui_ImplDX11_NewFrame();
     else ImGui_ImplDX12_NewFrame();
     DrainPanelInput({openState, g_inputEpoch.load()});
+    const bool packetUnchanged = g_panelGamepadGate.HasBlocked() ? IsGamepadPacketUnchanged() : false;
     ImGui_ImplWin32_NewFrame();
     // 后端已轮询真实手柄、ImGui 尚未消费事件：吞掉唤出时仍按住的 UI 副本。
-    g_panelGamepadGate.Filter(*GImGui);
+    g_panelGamepadGate.Filter(*GImGui, packetUnchanged);
     ImGuiIO& io = ImGui::GetIO();
     ImGui::GetPlatformIO().Platform_SetImeDataFn = SetImeDataFn;   // 每帧设一次：后端初始化时会塞它自己的
     io.MouseDrawCursor = true;   // 游戏把系统光标藏了，面板开着时自己画一个
@@ -1184,8 +1319,14 @@ void RenderPanel(IDXGISwapChain* sc)
         Render12(sc, ImGui::GetDrawData());
         return;
     }
+    ID3D11RenderTargetView* prevRtv = nullptr;
+    ID3D11DepthStencilView* prevDsv = nullptr;
+    g_ctx->OMGetRenderTargets(1, &prevRtv, &prevDsv);
     g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    g_ctx->OMSetRenderTargets(1, &prevRtv, prevDsv);
+    if (prevRtv) prevRtv->Release();
+    if (prevDsv) prevDsv->Release();
 
     if (g_debugAfterDraw) {
         ID3D11Texture2D* bb = nullptr;
@@ -1292,24 +1433,53 @@ void BeforeResize(IDXGISwapChain* sc)
     else if (g_api == kD3D12) WaitGpu12();
 }
 
+void AfterResize(IDXGISwapChain* sc, HRESULT r)
+{
+    if (FAILED(r) || sc != g_sc) return;
+    hdr::Detect(sc);
+    DXGI_SWAP_CHAIN_DESC d{};
+    if (SUCCEEDED(sc->GetDesc(&d)) && d.BufferDesc.Format != DXGI_FORMAT_UNKNOWN) {
+        if (g_api == kD3D12 && g_bbFormat != DXGI_FORMAT_UNKNOWN && d.BufferDesc.Format != g_bbFormat) {
+            ID3D12Device* dev = g_dev12;
+            Log("overlay: D3D12 ResizeBuffers 格式变化 %d -> %d，重建 PSO", (int)g_bbFormat, (int)d.BufferDesc.Format);
+            DropRenderer();
+            g_sc = sc;
+            g_wantQueueOf = dev;
+            g_openAt = ::GetTickCount64();
+        } else {
+            g_bbFormat = d.BufferDesc.Format;
+        }
+    }
+}
+
 HRESULT WINAPI HkResize(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_rendererMutex);
     if (g_dead.load()) return g_resize(sc, n, w, h, f, flags);
-    BeforeResize(sc);
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_rendererMutex);
+        if (!g_dead.load()) BeforeResize(sc);
+    }
     const HRESULT r = g_resize(sc, n, w, h, f, flags);
-    if (sc == g_sc) hdr::Detect(sc);
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_rendererMutex);
+        if (!g_dead.load()) AfterResize(sc, r);
+    }
     return r;
 }
 
 HRESULT WINAPI HkResize1(IDXGISwapChain3* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags, const UINT* mask,
                          IUnknown* const* queues)
 {
-    std::lock_guard<std::recursive_mutex> lock(g_rendererMutex);
     if (g_dead.load()) return g_resize1(sc, n, w, h, f, flags, mask, queues);
-    BeforeResize(sc);
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_rendererMutex);
+        if (!g_dead.load()) BeforeResize(sc);
+    }
     const HRESULT r = g_resize1(sc, n, w, h, f, flags, mask, queues);
-    if (sc == g_sc) hdr::Detect(sc);
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_rendererMutex);
+        if (!g_dead.load()) AfterResize(sc, r);
+    }
     return r;
 }
 
@@ -1443,10 +1613,21 @@ void Shutdown(bool processExiting)
     ImeRequest(false, false);
     SetStage("shutdown");
     Log("overlay: 收尾（api=%d，%s）", (int)g_api, processExiting ? "进程退出" : "正常卸载");
-    if (g_api == kD3D11) ImGui_ImplDX11_Shutdown();
-    else if (g_api == kD3D12) ImGui_ImplDX12_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
+    if (g_api == kD3D12) WaitGpu12();
+    if (ImGui::GetCurrentContext()) {
+        if (g_backendInited) {
+            if (g_api == kD3D11) ImGui_ImplDX11_Shutdown();
+            else if (g_api == kD3D12) ImGui_ImplDX12_Shutdown();
+            g_backendInited = false;
+        }
+        if (g_win32Inited) {
+            ImGui_ImplWin32_Shutdown();
+            g_win32Inited = false;
+        }
+        ImGui::DestroyContext();
+    }
+    g_backendInited = false;
+    g_win32Inited = false;
     ReleaseRtv();
     if (g_list) { g_list->Release(); g_list = nullptr; }
     for (UINT i = 0; i < kMaxBuffers; ++i)
@@ -1455,8 +1636,13 @@ void Shutdown(bool processExiting)
     if (g_fenceEvent) { ::CloseHandle(g_fenceEvent); g_fenceEvent = nullptr; }
     if (g_rtvHeap) { g_rtvHeap->Release(); g_rtvHeap = nullptr; }
     if (g_srvHeap) { g_srvHeap->Release(); g_srvHeap = nullptr; }
+    g_srvFree.clear();
+    g_fenceVal = 0;
+    for (auto& value : g_allocFence) value = 0;
     if (g_sc3) { g_sc3->Release(); g_sc3 = nullptr; }
     g_dev12 = nullptr;   // 不是我们的引用，别释放
+    g_api = kNone;
+    g_bbFormat = DXGI_FORMAT_UNKNOWN;
     // 队列同理：HkExecute 里是捡指针，没有 AddRef（见那里的注释）。
     // 这里绝对不能 Release —— 那是把游戏的引用还掉一个，游戏后面再用队列就是野指针。
     g_queue.store(nullptr);
@@ -1505,10 +1691,22 @@ void ShutdownForExit()
     Log("overlay: 收尾 1/6 等 GPU 把已提交的活干完");
     WaitGpu12();                        // 有界（2 秒），不碰已经不在的队列
     Log("overlay: 收尾 2/6 放 ImGui 后端与上下文");
-    if (g_api == kD3D11) ImGui_ImplDX11_Shutdown();
-    else if (g_api == kD3D12) ImGui_ImplDX12_Shutdown();   // 根签名、PSO、字体纹理都在这
-    ImGui_ImplWin32_Shutdown();
-    if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
+    if (ImGui::GetCurrentContext()) {
+        if (g_backendInited) {
+            if (g_api == kD3D11) ImGui_ImplDX11_Shutdown();
+            else if (g_api == kD3D12) ImGui_ImplDX12_Shutdown();   // 根签名、PSO、字体纹理都在这
+            g_backendInited = false;
+        }
+        if (g_win32Inited) {
+            ImGui_ImplWin32_Shutdown();
+            g_win32Inited = false;
+        }
+        ImGui::DestroyContext();
+    }
+    g_backendInited = false;
+    g_win32Inited = false;
+    g_api = kNone;
+    g_bbFormat = DXGI_FORMAT_UNKNOWN;
     Log("overlay: 收尾 3/6 放渲染目标、命令列表与分配器");
     ReleaseRtv();
     if (g_list) { g_list->Release(); g_list = nullptr; }

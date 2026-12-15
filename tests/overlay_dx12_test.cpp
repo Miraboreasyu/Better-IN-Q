@@ -317,6 +317,11 @@ int wmain(int argc, wchar_t** argv)
 
     // 退出收尾（「窗口销毁了但进程不退」走的就是这条路）：我们自己建的东西必须全放掉，
     // 而且不能再碰窗口过程 —— 窗口已经没了，跨线程 SetWindowLongPtrW 只会等死。
+    // 先模拟「回到标题切设备后 DropRenderer 尚未重建就退出游戏」的崩溃回归场景：
+    // DropRenderer 必须清空 g_api，且 ShutdownForExit 在无 ImGui 上下文时绝不能崩溃。
+    overlay::DropRenderer();
+    CHECK(!overlay::g_inited.load() && overlay::g_api == overlay::kNone && !ImGui::GetCurrentContext(),
+          "DropRenderer clears api and destroys ImGui context before exit");
     overlay::ShutdownForExit();
     CHECK(overlay::g_dead.load() && !overlay::g_inited.load() && !ImGui::GetCurrentContext(),
           "exit teardown marks the overlay dead and destroys the context");

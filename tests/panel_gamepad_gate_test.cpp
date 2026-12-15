@@ -56,6 +56,22 @@ int main()
     gate.Arm();
     gate.Filter(*ctx); Consume(*ctx);
     CHECK(!ImGui::GetKeyData(ImGuiKey_GamepadFaceDown)->Down, "reopen clears stale down state without queued event");
+
+    // 回归 H10：dwPacketNumber 未变时 ImGui_ImplWin32_UpdateGamepads 不发事件，
+    // packetUnchanged=true 必须保持 blocked_，防止松手错帧把残余键泄漏进面板。
+    gate.Arm();
+    io.AddKeyEvent(ImGuiKey_GamepadFaceLeft, true);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true);
+    gate.Filter(*ctx, false); Consume(*ctx);
+    CHECK(gate.HasBlocked(), "H10: X and B armed as blocked");
+    // 第 2 帧 dwPacketNumber 未变：队列无事件，但键依然被物理按住
+    gate.Filter(*ctx, true); Consume(*ctx);
+    CHECK(gate.HasBlocked(), "H10: unchanged packet keeps held buttons blocked");
+    // 第 3 帧松开 X 但 B 仍按着，后端重新发 B=true，必须继续拦截 B
+    io.AddKeyEvent(ImGuiKey_GamepadFaceRight, true);
+    gate.Filter(*ctx, false); Consume(*ctx);
+    CHECK(!ImGui::GetKeyData(ImGuiKey_GamepadFaceRight)->Down, "H10: remaining held B stays suppressed after unchanged packet");
+
     ImGui::DestroyContext(ctx);
     std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
