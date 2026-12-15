@@ -161,6 +161,20 @@ int main()
     CHECK(Has(66845, "dnstnkkru"), "Japanese kana initials densetsu no kokuryuu");
     CHECK(Has(1602, "mcbknut"), "Kana initials include vowel morae");
     CHECK(!Has(66845, "qqqq"), "unrelated initials rejected");
+
+    // 回归 M1：ContainsFolded 回溯修复（此前 55 个真实任务搜不到，例如 HR Rathalos / New World / Eater）
+    CHECK(Has(735, "rathalos"), "回归 M1：Special Arena: HR Rathalos 搜 rathalos 命中");
+    CHECK(Has(635, "rathian"), "回归 M1：Special Arena: HR Rathian 搜 rathian 命中");
+    CHECK(Has(637, "radobaan"), "回归 M1：Special Arena: HR Radobaan 搜 radobaan 命中");
+    CHECK(Has(992, "world"), "回归 M1：The White Winds of the New World 搜 world 命中");
+    CHECK(Has(794, "fire"), "回归 M1：Bazelgeuse in the Field of Fire 搜 fire 命中");
+    CHECK(Has(891, "eater"), "回归 M1：The Eater of Elders 搜 eater 命中");
+    // 回归 L1：栈上拷贝的 QuestInfo 不会触发 &q - kQuests 越界
+    if (const QuestInfo* orig = gamedata::FindQuest(66845)) {
+        QuestInfo stackCopy = *orig;
+        CHECK(gamedata::QuestMatches(stackCopy, "hl") && gamedata::QuestMatches(stackCopy, "densetsu"),
+              "回归 L1：非全局表 QuestInfo 拷贝可安全匹配");
+    }
     TestFoodSkillShortNames();
 
     std::printf(g_fail ? "\n%d 项失败\n" : "\n全部通过（0 项失败）\n", g_fail);

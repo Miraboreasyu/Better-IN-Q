@@ -36,18 +36,21 @@ struct Pad {
 Pad g_pad[XUSER_MAX_COUNT];
 
 // 给快捷键用的「游戏刚读到的原始状态」（过滤前：组合键扣住的键也照记，快捷键要认它们）
+// buttons(低16) | lt(16..23) | rt(24..31) 打包成单个 32 位原子，避免跨帧撕裂。
 struct Published {
-    std::atomic<unsigned int> buttons{0};
-    std::atomic<unsigned int> triggers{0};   // 低 8 位 LT，高 8 位 RT
+    std::atomic<unsigned int> state{0};
     std::atomic<unsigned long long> at{0};
 } g_pub[XUSER_MAX_COUNT];
 
 void Publish(DWORD i, const XINPUT_STATE& s)
 {
     if (i >= XUSER_MAX_COUNT) return;
-    g_pub[i].buttons.store(s.Gamepad.wButtons);
-    g_pub[i].triggers.store((unsigned)s.Gamepad.bLeftTrigger | ((unsigned)s.Gamepad.bRightTrigger << 8));
-    g_pub[i].at.store(::GetTickCount64());
+    const unsigned int packed =
+        static_cast<unsigned int>(s.Gamepad.wButtons) |
+        (static_cast<unsigned int>(s.Gamepad.bLeftTrigger) << 16) |
+        (static_cast<unsigned int>(s.Gamepad.bRightTrigger) << 24);
+    g_pub[i].state.store(packed, std::memory_order_relaxed);
+    g_pub[i].at.store(::GetTickCount64(), std::memory_order_release);
 }
 
 
@@ -140,12 +143,12 @@ bool Installed() { return g_installed; }
 bool Latest(unsigned long pad, unsigned short* buttons, unsigned char* lt, unsigned char* rt)
 {
     if (pad >= XUSER_MAX_COUNT) return false;
-    const unsigned long long at = g_pub[pad].at.load();
+    const unsigned long long at = g_pub[pad].at.load(std::memory_order_acquire);
     if (!at || ::GetTickCount64() - at > 1000) return false;
-    if (buttons) *buttons = (unsigned short)g_pub[pad].buttons.load();
-    const unsigned t = g_pub[pad].triggers.load();
-    if (lt) *lt = (unsigned char)(t & 0xFF);
-    if (rt) *rt = (unsigned char)((t >> 8) & 0xFF);
+    const unsigned int packed = g_pub[pad].state.load(std::memory_order_relaxed);
+    if (buttons) *buttons = static_cast<unsigned short>(packed & 0xFFFFu);
+    if (lt) *lt = static_cast<unsigned char>((packed >> 16) & 0xFFu);
+    if (rt) *rt = static_cast<unsigned char>((packed >> 24) & 0xFFu);
     return true;
 }
 

@@ -608,6 +608,10 @@ void FollowFocusedRow()
     else if (a.y < w->ClipRect.Min.y) ImGui::SetScrollY(ImGui::GetScrollY() - (w->ClipRect.Min.y - a.y));
 }
 
+// 记录最近一帧打开的单列 PickPopup 窗口 ID，精确阻止其横向导航，
+// 绝不依赖 w->Name 子串匹配（BeginPopup 窗口名是 ##Popup_xxxxxxxx，且避免误伤 ###pickconfig 模态窗）。
+ImGuiID g_pickPopupId = 0;
+
 // 选择弹窗：返回选中的下标（没选返回 -1）
 int PickPopup(const char* id, const std::vector<std::string>& items, int current,
               const Config* previewConfig = nullptr, const std::vector<int>* previewIds = nullptr)
@@ -616,6 +620,7 @@ int PickPopup(const char* id, const std::vector<std::string>& items, int current
     ImGui::SetNextWindowSizeConstraints(ImVec2(320 * S, 0), ImVec2(420 * S, 460 * S));
     if (ImGui::BeginPopup(id)) {
         ImGuiWindow* popupWindow = ImGui::GetCurrentWindow();
+        if (popupWindow) g_pickPopupId = popupWindow->ID;
         ImGuiStorage* pickStore = ImGui::GetStateStorage();
         const ImGuiID pickKey = ImGui::GetID("#pickFocus");
         ImGuiID s_pickFocus = (ImGuiID)(uintptr_t)pickStore->GetVoidPtr(pickKey);
@@ -1851,7 +1856,7 @@ void PageFood(Model& m)
                              : nullptr,
                false);
     // 左摇杆按下：把选中的这份猫饭放进移动模式，上下键换位置（只改显示顺序，编号不动）
-    if (g_reorderDir && g_listFocusId) {
+    if (g_reorderDir && g_listFocusId && FoodAlive(c, g_listFocusId)) {
         ReorderItem(m, kMoveFood, g_listFocusId, g_reorderDir);
         g_focusId = g_listFocusId;
     }
@@ -1906,7 +1911,7 @@ void PageFood(Model& m)
                 Log("ui: 猫饭 %s id=%d", wasEaten ? "取消" : "选中", fid);
             }
         }
-        if (!moving && ImGui::IsItemFocused() &&
+        if (!moving && FoodAlive(c, fid) && ImGui::IsItemFocused() &&
             (ImGui::IsKeyPressed(ImGuiKey_F, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft, false)))
             OpenRename(m, kRenameFood, fid);
         // Y 始终直接编辑；套装锁定猫饭时也不改变全局备用选择。
@@ -1916,8 +1921,8 @@ void PageFood(Model& m)
             g_editFood = fid;
             Go(kFoodEdit);
         }
-        // 按左摇杆：进入移动模式
-        if (!moving && ImGui::IsItemFocused() &&
+        // 按左摇杆：进入移动模式（墓碑条目不参与排序）
+        if (!moving && FoodAlive(c, fid) && ImGui::IsItemFocused() &&
             (ImGui::IsKeyPressed(ImGuiKey_GamepadL3, false) || ImGui::IsKeyPressed(ImGuiKey_E, false))) {
             Log("ui: 猫饭进入移动模式 id=%d", fid);
             g_moveKind = kMoveFood;
@@ -1943,7 +1948,7 @@ void PageFood(Model& m)
     if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) g_mouseDownRow.clear();
     ImGui::Dummy(ImVec2(0, 8 * S));
     const bool newFood = PillButton("##newfood", i18n::Tr("新建猫饭", "New meal", "新規猫飯"), ImGui::GetContentRegionAvail().x, 46 * S, kSecondary, kIcPlus);
-    if (c.foods.empty()) FocusDefault();
+    if (ids.empty()) FocusDefault();
     ImGui::Dummy(ImVec2(0, 2 * S));
     if (newFood) {
         const int n = c.AllocFoodId();     // 编号只增不减：删掉的猫饭编号不会再分给新的
@@ -2608,6 +2613,13 @@ void RenamePopup(Model& m)
     ImGui::PushStyleColor(ImGuiCol_FrameBg, V(IM_COL32(48, 42, 34, 255)));
     ImGui::PushStyleColor(ImGuiCol_Text, V(kText));
     std::string hint;
+    if (isSet && (g_renameId < 0 || g_renameId >= static_cast<int>(c.sets.size()))) {
+        close();
+        ImGui::EndPopup();
+        ImGui::PopStyleVar(4);
+        ImGui::PopStyleColor(5);
+        return;
+    }
     if (g_renameCreate) {
         hint = isSet ? c.sets[g_renameId].name
                      : i18n::Fmt(i18n::Tr("猫饭 %d", "Meal %d", "猫飯 %d"), g_renameId);
@@ -2850,7 +2862,17 @@ std::string OperationHints(const Model& m)
     const bool mouse = g_hintSource.source == hints::Source::Mouse;
     std::string text = pad ? i18n::Tr("手柄：", "Gamepad: ", "パッド：")
         : mouse ? i18n::Tr("鼠标：", "Mouse: ", "マウス：") : i18n::Tr("键盘：", "Keyboard: ", "キーボード：");
-    auto add = [&](const char* value) { if (text.back() != ' ' && text.back() != ':') text += "  ·  "; text += value; };
+    auto endsWithFullwidthColon = [](const std::string& s) {
+        return s.size() >= 3 &&
+               static_cast<unsigned char>(s[s.size() - 3]) == 0xEF &&
+               static_cast<unsigned char>(s[s.size() - 2]) == 0xBC &&
+               static_cast<unsigned char>(s[s.size() - 1]) == 0x9A;
+    };
+    auto add = [&](const char* value) {
+        if (!text.empty() && text.back() != ' ' && text.back() != ':' && !endsWithFullwidthColon(text))
+            text += "  ·  ";
+        text += value;
+    };
     if (g_cap.spec) {
         add(g_cap.pad ? i18n::Tr("按手柄组合后松开以保存", "Press pad combo, release to save", "パッドの組合せを押して離すと保存")
                       : i18n::Tr("按键盘组合后松开以保存", "Press key combo, release to save", "キーの組合せを押して離すと保存"));
@@ -3242,12 +3264,15 @@ void LetterNavigation(ImGuiContext* ctx, ImGuiContextHook*)
     ImGuiContext& g = *ctx;
     ImGuiIO& io = g.IO;
     TrackHintInput(g);
-    // 选择清单弹窗（pick_*）是单列，左右没有去处；横向导航会把焦点带出弹窗，
-    // 之后列表就不再跟着上下滚。确认类弹窗仍有左右按钮，不能一起吞掉。
+    // 选择清单弹窗（PickPopup）是单列，左右没有去处；横向导航会把焦点带出弹窗，
+    // 之后列表就不再跟着上下滚。确认类/文件选择模态弹窗仍有左右按钮，不能一起吞掉。
     bool listPopup = false;
-    for (int i = 0; i < g.OpenPopupStack.Size; ++i) {
-        const ImGuiWindow* w = g.OpenPopupStack[i].Window;
-        if (w && w->Name && std::strstr(w->Name, "pick")) { listPopup = true; break; }
+    if (g_pickPopupId != 0) {
+        for (int i = 0; i < g.OpenPopupStack.Size; ++i) {
+            const ImGuiWindow* w = g.OpenPopupStack[i].Window;
+            if (w && w->ID == g_pickPopupId) { listPopup = true; break; }
+        }
+        if (!listPopup) g_pickPopupId = 0;
     }
     if (listPopup && g.NavMoveSubmitted &&
         (g.NavMoveDir == ImGuiDir_Left || g.NavMoveDir == ImGuiDir_Right))

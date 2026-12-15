@@ -65,17 +65,26 @@ bool PinyinMatches(const Syllables& w, const std::string& n)
 bool ContainsFolded(const char* hay, const std::string& n)
 {
     if (!hay || !*hay || n.empty()) return false;
-    std::size_t j = 0;
+    std::string folded;
+    folded.reserve(64);
     for (const char* p = hay; *p; ++p) {
         const unsigned char ch = (unsigned char)*p;
         if (ch == ' ' || ch == '\'') continue;
-        if ((char)std::tolower(ch) == n[j]) {
-            if (++j == n.size()) return true;
-        } else {
-            j = 0;
-        }
+        folded.push_back((char)std::tolower(ch));
     }
-    return false;
+    return folded.find(n) != std::string::npos;
+}
+
+bool ContainsAsciiCaseInsensitive(const char* hay, const std::string& lowerNeedle)
+{
+    if (!hay || !*hay || lowerNeedle.empty()) return false;
+    std::string folded;
+    for (const char* p = hay; *p; ++p) {
+        const unsigned char ch = (unsigned char)*p;
+        if (ch == ' ' || ch == '\'') continue;
+        folded.push_back((ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : (char)ch);
+    }
+    return folded.find(lowerNeedle) != std::string::npos;
 }
 
 // ---- 日文：假名与罗马音 ----
@@ -227,15 +236,45 @@ std::string KanaInitials(const char* text)
 
 struct JaIndex { std::string kana; std::string romaji; std::string initials; std::string english; };
 
-// 读音的归一化结果按任务下标缓存（只算一次）
-const JaIndex& JaOf(const QuestInfo& q)
+// 读音的归一化结果按任务下标缓存（只算一次，C++11 线程安全静态初始化）
+JaIndex MakeJaIndex(const QuestInfo& k)
 {
-    static std::vector<JaIndex> cache;
-    if (cache.empty()) {
-        cache.reserve(sizeof(kQuests) / sizeof(kQuests[0]));
-        for (const auto& k : kQuests) cache.push_back({NormKana(k.jaKana), FoldRomaji(k.jaRomaji), KanaInitials(k.jaKana), WordInitials(k.en)});
-    }
-    return cache[(std::size_t)(&q - kQuests)];
+    return {NormKana(k.jaKana ? k.jaKana : ""),
+            FoldRomaji(k.jaRomaji ? k.jaRomaji : ""),
+            KanaInitials(k.jaKana ? k.jaKana : ""),
+            WordInitials(k.en ? k.en : "")};
+}
+
+const std::vector<JaIndex>& JaCache()
+{
+    static const std::vector<JaIndex> cache = [] {
+        std::vector<JaIndex> v;
+        v.reserve(sizeof(kQuests) / sizeof(kQuests[0]));
+        for (const auto& k : kQuests) v.push_back(MakeJaIndex(k));
+        return v;
+    }();
+    return cache;
+}
+
+const std::vector<Syllables>& PinyinCache()
+{
+    static const std::vector<Syllables> cache = [] {
+        std::vector<Syllables> v;
+        v.reserve(sizeof(kQuests) / sizeof(kQuests[0]));
+        for (const auto& k : kQuests) v.push_back(ParsePinyin(k.pinyin));
+        return v;
+    }();
+    return cache;
+}
+
+std::size_t QuestIndexOf(const QuestInfo& q)
+{
+    constexpr std::size_t kCount = sizeof(kQuests) / sizeof(kQuests[0]);
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(&q);
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(kQuests);
+    if (addr >= base && addr < base + kCount * sizeof(QuestInfo) && ((addr - base) % sizeof(QuestInfo)) == 0)
+        return (addr - base) / sizeof(QuestInfo);
+    return kCount;
 }
 } // namespace
 
@@ -276,15 +315,18 @@ bool QuestMatches(const QuestInfo& q, const std::string& needle)
     if (n.empty()) return true;
     if (digits) return std::to_string(q.id).compare(0, n.size(), n) == 0;
     if (ContainsFolded(q.en, n)) return true;
-    // 拼音按任务顺序缓存（只解析一次）
-    static std::vector<Syllables> cache;
-    if (cache.empty())
-        for (const auto& k : kQuests) cache.push_back(ParsePinyin(k.pinyin));
-    if (PinyinMatches(cache[&q - kQuests], n)) return true;
-    // 中文 / 日文的字面包含（这两种没有大小写）
-    if (std::strstr(q.zh, n.c_str()) != nullptr || std::strstr(q.ja, n.c_str()) != nullptr) return true;
+    const std::size_t idx = QuestIndexOf(q);
+    constexpr std::size_t kCount = sizeof(kQuests) / sizeof(kQuests[0]);
+    if (idx < kCount) {
+        if (PinyinMatches(PinyinCache()[idx], n)) return true;
+    } else if (PinyinMatches(ParsePinyin(q.pinyin), n)) {
+        return true;
+    }
+    // 中文 / 日文的字面包含（兼容其中 USJ/MHW/MR/EX 等 ASCII 大小写）
+    if (ContainsAsciiCaseInsensitive(q.zh, n) || ContainsAsciiCaseInsensitive(q.ja, n)) return true;
     // 日文读音：假名（でんせつ）和罗马音（densetsu / kokuryuu）
-    const JaIndex& ja = JaOf(q);
+    JaIndex dynamicJa;
+    const JaIndex& ja = (idx < kCount) ? JaCache()[idx] : (dynamicJa = MakeJaIndex(q));
     // At least two ASCII letters: avoid treating punctuation/non-Latin text as
     // an empty abbreviation. Match contiguous initials, not arbitrary letters.
     if (n.size() >= 2 && std::all_of(n.begin(), n.end(), [](unsigned char c) { return c >= 'a' && c <= 'z'; }) &&

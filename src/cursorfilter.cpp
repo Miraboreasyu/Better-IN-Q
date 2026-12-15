@@ -210,8 +210,20 @@ void SetBlock(bool block)
         g_clipDirty = g_clipOn;
         if (g_clipOn) clip(GameWindowRect(win) ? &win : nullptr);
     } else {
-        if (g_moved) setPos(g_pos.x, g_pos.y);   // 放回游戏想放的地方，关面板那一帧视角不会猛跳
-        if (g_clipDirty) clip(g_clipOn ? &g_clip : nullptr);
+        // 真实运行中若游戏窗口已销毁或失焦，只解除可能残留的裁剪框，绝不瞬移或重锁桌面光标。
+        bool restoreToGame = g_hasTestOps;
+        if (!restoreToGame) {
+            const HWND fg = ::GetForegroundWindow();
+            DWORD pid = 0;
+            if (fg && ::IsWindow(fg)) ::GetWindowThreadProcessId(fg, &pid);
+            restoreToGame = (pid == ::GetCurrentProcessId());
+        }
+        if (restoreToGame) {
+            if (g_moved) setPos(g_pos.x, g_pos.y);   // 放回游戏想放的地方，关面板那一帧视角不会猛跳
+            if (g_clipDirty) clip(g_clipOn ? &g_clip : nullptr);
+        } else if (g_clipDirty) {
+            clip(nullptr);
+        }
     }
     g_block = block;
 }

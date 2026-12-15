@@ -129,13 +129,21 @@ bool Input::Init()
 
 void Input::Poll()
 {
+    struct CachedPad {
+        bool valid = false;
+        unsigned short buttons = 0;
+        unsigned char lt = 0;
+        unsigned char rt = 0;
+    };
+    static CachedPad cached[XUSER_MAX_COUNT]{};
+
     DWORD pid = 0;
     ::GetWindowThreadProcessId(::GetForegroundWindow(), &pid);
     focused_ = (pid == ::GetCurrentProcessId());
     padOk_ = false;
     buttons_ = 0;
     lt_ = rt_ = 0;
-    if (!focused_ || !g_getState) return;
+    if (!focused_) return;
     const ULONGLONG now = ::GetTickCount64();
     for (DWORD i = 0; i < XUSER_MAX_COUNT; ++i) {
         unsigned short btn = 0;
@@ -143,17 +151,31 @@ void Input::Poll()
         // 游戏自己每帧读手柄（经过 padfilter），状态直接从那儿拿：这一路不用再问 XInput。
         // 只有游戏没在读（比如它换用别的库、或这个位置没手柄）才自己补一次，而且会退避。
         if (!padfilter::Latest(i, &btn, &l, &r)) {
-            if (now < g_probeAt[i]) continue;
-            g_probeAt[i] = now + 50;   // 自己补探也最多 20 Hz，别把 XInput 当忙轮询用
-            XINPUT_STATE s{};
-            ++g_ourCalls;
-            if (g_getState(i, &s) != ERROR_SUCCESS) {
-                g_probeAt[i] = now + (i == 0 ? 1000 : 3000);   // 没手柄：隔一会儿再看
+            if (!g_getState) {
+                cached[i].valid = false;
                 continue;
             }
-            btn = s.Gamepad.wButtons;
-            l = s.Gamepad.bLeftTrigger;
-            r = s.Gamepad.bRightTrigger;
+            if (now < g_probeAt[i]) {
+                if (!cached[i].valid) continue;
+                btn = cached[i].buttons;
+                l = cached[i].lt;
+                r = cached[i].rt;
+            } else {
+                g_probeAt[i] = now + 50;   // 自己补探也最多 20 Hz，别把 XInput 当忙轮询用
+                XINPUT_STATE s{};
+                ++g_ourCalls;
+                if (g_getState(i, &s) != ERROR_SUCCESS) {
+                    cached[i].valid = false;
+                    g_probeAt[i] = now + (i == 0 ? 1000 : 3000);   // 没手柄：隔一会儿再看
+                    continue;
+                }
+                btn = s.Gamepad.wButtons;
+                l = s.Gamepad.bLeftTrigger;
+                r = s.Gamepad.bRightTrigger;
+                cached[i] = {true, btn, l, r};
+            }
+        } else {
+            cached[i] = {true, btn, l, r};
         }
         padOk_ = true;
         buttons_ |= btn;

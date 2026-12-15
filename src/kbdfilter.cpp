@@ -33,30 +33,55 @@ struct Orig {
 } g_orig = {};
 
 std::atomic<bool> g_block{false};
+std::atomic<unsigned char> g_latched[256] = {};
 bool g_installed = false;
 // 面板开着期间每个函数被调了几次（诊断用：日志里能看出游戏到底走哪条路读键盘）
 std::atomic<long> g_calls[5] = {};
 
 SHORT WINAPI HkGetAsyncKeyState(int vk)
 {
-    if (!g_block.load(std::memory_order_relaxed)) return g_orig.async(vk);
-    ++g_calls[0];
-    return 0;
+    if (g_block.load(std::memory_order_relaxed)) {
+        ++g_calls[0];
+        return 0;
+    }
+    const SHORT s = g_orig.async(vk);
+    if (vk >= 0 && vk < 256 && g_latched[vk].load(std::memory_order_relaxed)) {
+        if (s & 0x8000) return 0;
+        g_latched[vk].store(0, std::memory_order_relaxed);
+    }
+    return s;
 }
 
 SHORT WINAPI HkGetKeyState(int vk)
 {
-    if (!g_block.load(std::memory_order_relaxed)) return g_orig.state(vk);
-    ++g_calls[1];
-    return 0;
+    if (g_block.load(std::memory_order_relaxed)) {
+        ++g_calls[1];
+        return 0;
+    }
+    const SHORT s = g_orig.state(vk);
+    if (vk >= 0 && vk < 256 && g_latched[vk].load(std::memory_order_relaxed)) {
+        if (s & 0x8000) return static_cast<SHORT>(s & ~0x8000);
+        g_latched[vk].store(0, std::memory_order_relaxed);
+    }
+    return s;
 }
 
 BOOL WINAPI HkGetKeyboardState(PBYTE st)
 {
-    if (!g_block.load(std::memory_order_relaxed)) return g_orig.kbState(st);
-    ++g_calls[2];
-    if (st) std::memset(st, 0, 256);   // 全「没按下」
-    return TRUE;
+    if (g_block.load(std::memory_order_relaxed)) {
+        ++g_calls[2];
+        if (st) std::memset(st, 0, 256);   // 全「没按下」
+        return TRUE;
+    }
+    const BOOL ok = g_orig.kbState(st);
+    if (ok && st) {
+        for (int vk = 0; vk < 256; ++vk) {
+            if (!g_latched[vk].load(std::memory_order_relaxed)) continue;
+            if (st[vk] & 0x80) st[vk] &= static_cast<BYTE>(~0x80);
+            else g_latched[vk].store(0, std::memory_order_relaxed);
+        }
+    }
+    return ok;
 }
 
 UINT WINAPI HkGetRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT hdr)
@@ -169,7 +194,19 @@ bool Install(std::string& info)
 
 bool Installed() { return g_installed; }
 
-void SetBlock(bool block) { g_block.store(block, std::memory_order_relaxed); }
+void SetBlock(bool block)
+{
+    const bool prev = g_block.load(std::memory_order_relaxed);
+    if (!block && prev && g_orig.async) {
+        // 关闭面板解除拦截前，锁存此刻仍被按住的键，直到松开再放行给游戏（避免 Esc/左键泄漏）
+        for (int vk = 1; vk < 256; ++vk) {
+            g_latched[vk].store((g_orig.async(vk) & 0x8000) ? 1 : 0, std::memory_order_relaxed);
+        }
+    } else if (block) {
+        for (int vk = 0; vk < 256; ++vk) g_latched[vk].store(0, std::memory_order_relaxed);
+    }
+    g_block.store(block, std::memory_order_release);
+}
 
 void ResetStats()
 {

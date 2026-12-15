@@ -65,12 +65,22 @@ Slot* Find(void* self)
     return nullptr;
 }
 
-// 键盘：cb=256，全零 = 所有键都松开；鼠标：DIMOUSESTATE，全零 = 没动也没按
+// 键盘：cb=256，全零 = 所有键都松开；鼠标：DIMOUSESTATE，全零 = 没动也没按；
+// 手柄（DIJOYSTATE/DIJOYSTATE2）清零后需把 rgdwPOV 置为 0xFFFFFFFF（居中），避免变成方向键上按住。
 HRESULT WINAPI HkGetDeviceState(void* self, DWORD cb, LPVOID data)
 {
     Slot* s = Find(self);
     if (g_block.load(std::memory_order_relaxed)) {
-        if (data && cb) std::memset(data, 0, cb);
+        if (data && cb) {
+            std::memset(data, 0, cb);
+            if (cb == sizeof(DIJOYSTATE)) {
+                auto* js = static_cast<DIJOYSTATE*>(data);
+                for (DWORD& pov : js->rgdwPOV) pov = 0xFFFFFFFFu;
+            } else if (cb == sizeof(DIJOYSTATE2)) {
+                auto* js2 = static_cast<DIJOYSTATE2*>(data);
+                for (DWORD& pov : js2->rgdwPOV) pov = 0xFFFFFFFFu;
+            }
+        }
         return DI_OK;
     }
     return s ? s->state(self, cb, data) : DIERR_NOTACQUIRED;
@@ -80,6 +90,15 @@ HRESULT WINAPI HkGetDeviceData(void* self, DWORD cb, LPVOID data, LPDWORD inout,
 {
     Slot* s = Find(self);
     if (g_block.load(std::memory_order_relaxed)) {
+        // 拦截期间顺手排空 DirectInput 环形缓冲，避免关闭面板瞬间把堆积事件一次性倾泻给游戏。
+        if (s && s->data && cb >= sizeof(DIDEVICEOBJECTDATA) && cb <= 128) {
+            alignas(8) unsigned char scratch[16 * 128];
+            for (int iter = 0; iter < 8; ++iter) {
+                DWORD drain = 16;
+                const HRESULT hr = s->data(self, cb, scratch, &drain, 0);
+                if (FAILED(hr) || drain < 16) break;
+            }
+        }
         if (inout) *inout = 0;   // 没有输入事件
         return DI_OK;
     }
@@ -207,6 +226,17 @@ bool CreateOwn(const CreateFn create, std::string& info)
     if (kb) kb->Release();
     if (ms) ms->Release();
     di->Release();
+    IDirectInput8A* diA = nullptr;
+    if (SUCCEEDED(create(::GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8A,
+                         reinterpret_cast<void**>(&diA), nullptr)) && diA) {
+        IDirectInputDevice8A* kbA = nullptr;
+        IDirectInputDevice8A* msA = nullptr;
+        if (SUCCEEDED(diA->CreateDevice(GUID_SysKeyboard, &kbA, nullptr)) && kbA) PatchVtable(*reinterpret_cast<void***>(kbA));
+        if (SUCCEEDED(diA->CreateDevice(GUID_SysMouse, &msA, nullptr)) && msA) PatchVtable(*reinterpret_cast<void***>(msA));
+        if (kbA) kbA->Release();
+        if (msA) msA->Release();
+        diA->Release();
+    }
     const int nslots = g_nslots.load(std::memory_order_acquire);
     if (!nslots) {
         info = i18n::Tr("建不了 DirectInput 键盘/鼠标设备", "cannot create a DirectInput keyboard/mouse device",
@@ -263,7 +293,7 @@ bool Install(std::string& info)
                         "ゲームのモジュールに DirectInput8Create のポインタがなく、自前のデバイスも作れません");
         return false;
     }
-    if (nslots) g_installed = true;
+    if (nslots || hits) g_installed = true;
     info = ownOk
                ? i18n::Fmt(i18n::Tr("DirectInput8Create x%d + 设备虚表 x%d", "DirectInput8Create x%d + vtables x%d",
                                     "DirectInput8Create x%d + 仮想表 x%d"),
