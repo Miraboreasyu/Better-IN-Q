@@ -10,7 +10,7 @@ plugin: it is loaded with the game, and `Insert` opens the panel.
 2. Merge the `nativePC` folder from the archive into the game folder.
 3. Start the game; when you are back at a hub, the chat box shows "Better-IN-Q 0.7.5 已就绪".
 
-Uninstall: delete `nativePC\plugins\BetterINQ` (settings live there too).
+Uninstall: delete `nativePC\plugins\BetterINQ.dll` (settings and logs live under `nativePC\plugins\BetterINQ\` and can also be removed if no longer needed).
 Do not run the original IN-Q.exe at the same time.
 
 ## Settings backup and restore
@@ -28,7 +28,7 @@ Settings offers **Export settings** and **Import settings**. A `.biq` backup inc
 
 | Action | Input |
 | --- | --- |
-| Open / close the panel | `Insert` (keyboard only) |
+| Open / close the panel | `Insert` or gamepad `LB+LT+X` |
 | Move | D-pad / left stick / arrow keys |
 | Confirm | `A` (Enter or Space) |
 | Back | `B` (Esc) |
@@ -75,18 +75,18 @@ page says so and the rows here can only be edited — the loadout's meal wins.
 
 ## Settings
 
-- Language: 中文 / English / 日本語 (defaults to your system language)
+- Language: 中文 / English / 日本語 (defaults to `zh`; set `Language=auto` in `BetterINQ.ini` to follow system language)
 - Restart mode: restart directly / reset and re-accept at the hub / accept only, do not depart
 - Wingdrake start, shorter transition fades, panel opacity
-- Three hotkey rows: restart / open panel / reset only. Select a cell with A or a click, then
-  press the key you want; pressing gamepad X or Delete clears the cell
-- Save slot: 1 / 2 / 3 (see below)
+- Four hotkey rows: restart / open panel / reset only / refill. Select a cell with A or a click, then
+  press the key you want; pressing gamepad `X` or keyboard `Esc` clears the cell
+- Save slot: automatically detected from the loaded character (1 / 2 / 3)
 
 ## Reset only
 
 Same as the original IN-Q "Reset only": resets the current quest back to the hub without
-accepting or departing. It has no hotkey by default; use the button on the home page, or record
-one on the third hotkey row in Settings.
+accepting or departing. Default hotkey is `Home` or gamepad `LB+RB+L3+R3` (can also be triggered
+from the home page button or customized in Settings).
 
 ## Importing from the original IN-Q
 
@@ -100,8 +100,7 @@ link, quest IDs, meals, language and reset mode. Gamepad hotkeys are not importe
 
 Different Steam accounts on the same PC, or different saves of the same account, keep separate
 loadouts and meals:
-- the account is detected automatically;
-- pick the save slot 1 / 2 / 3 in Settings (do it after switching saves in game).
+- both the Steam account and the active save slot (1 / 2 / 3) are detected automatically after loading a character.
 
 Switching only swaps loadouts and meals; panel settings, hotkeys and language always follow you.
 Clicking the current slot does nothing.

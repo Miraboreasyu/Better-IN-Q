@@ -3,7 +3,10 @@
 #                          sh install.sh uninstall  卸载（只删 DLL，配置和日志留着）
 # 配置已经存在时不覆盖，免得冲掉你在游戏外改过的设置。
 set -e
-GAME="D:/steam/steamapps/common/Monster Hunter World"
+GAME="${MHW_GAME_DIR:-C:/Program Files (x86)/Steam/steamapps/common/Monster Hunter World}"
+if [ -n "$1" ] && [ "$1" != "uninstall" ]; then
+    GAME="$1"
+fi
 SRC="$(cd "$(dirname "$0")" && pwd)"
 PLUG="$GAME/nativePC/plugins"
 
@@ -28,8 +31,7 @@ echo "已安装：$PLUG/BetterINQ.dll"
 if [ -f "$PLUG/BetterINQ/BetterINQ.ini" ]; then
     echo "配置已存在，保留你的：$PLUG/BetterINQ/BetterINQ.ini"
 else
-    cp "$SRC/config/BetterINQ.ini" "$PLUG/BetterINQ/BetterINQ.ini"
-    echo "已放入配置：$PLUG/BetterINQ/BetterINQ.ini"
+    echo "未检测到配置，首次进游戏时将由插件自动生成默认配置：$PLUG/BetterINQ/BetterINQ.ini"
 fi
 
 if tasklist 2>/dev/null | grep -qi "IN-Q.exe"; then

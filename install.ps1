@@ -8,7 +8,7 @@
 #  注意：本文件是 UTF-8 带 BOM（Windows PowerShell 5.1 读无 BOM 的 .ps1 会按 GBK 解，中文会把它弄坏）。
 # ============================================================================
 param(
-    [string]$Game = "D:\steam\steamapps\common\Monster Hunter World",
+    [string]$Game = "C:\Program Files (x86)\Steam\steamapps\common\Monster Hunter World",
     [switch]$Uninstall
 )
 
@@ -45,8 +45,7 @@ Write-Host "已安装：$Dll"
 if (Test-Path $Ini) {
     Write-Host "配置已存在，保留你的：$Ini"
 } else {
-    Copy-Item (Join-Path $Src "config\BetterINQ.ini") $Ini
-    Write-Host "已放入配置：$Ini"
+    Write-Host "未检测到配置，首次进游戏时将由插件自动生成默认配置：$Ini"
 }
 
 if (Get-Process -Name "IN-Q" -ErrorAction SilentlyContinue) {

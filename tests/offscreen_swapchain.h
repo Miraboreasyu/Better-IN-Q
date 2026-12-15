@@ -14,20 +14,25 @@
 
 namespace offscreen_test {
 
+inline bool IsHeadlessEnvSet()
+{
+    char buf[8]{};
+    const DWORD n = ::GetEnvironmentVariableA("BETTERINQ_HEADLESS", buf, static_cast<DWORD>(sizeof(buf)));
+    return n == 1 && buf[0] == '1';
+}
+
 inline bool IsHeadlessRequested(int argc, char** argv)
 {
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--headless") == 0) return true;
-    const char* env = std::getenv("BETTERINQ_HEADLESS");
-    return env && env[0] == '1' && env[1] == '\0';
+    return IsHeadlessEnvSet();
 }
 
 inline bool IsHeadlessRequested(int argc, wchar_t** argv)
 {
     for (int i = 1; i < argc; ++i)
         if (std::wcscmp(argv[i], L"--headless") == 0) return true;
-    const char* env = std::getenv("BETTERINQ_HEADLESS");
-    return env && env[0] == '1' && env[1] == '\0';
+    return IsHeadlessEnvSet();
 }
 
 namespace detail {

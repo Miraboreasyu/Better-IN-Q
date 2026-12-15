@@ -15,20 +15,13 @@ SUFFIX = sys.argv[2] if len(sys.argv) > 2 else ''
 ZIP = os.path.join(OUT_DIR, 'Better-IN-Q %s%s.zip' % (VER, SUFFIX))
 
 PLUG = 'nativePC/plugins/'
-DATA = PLUG + 'BetterINQ/'
 
-
-def text_for_windows(path):
-    # 说明给人看：转成 CRLF、加 UTF-8 BOM，老版记事本打开也不乱码
-    s = open(path, 'r', encoding='utf-8').read().replace('\r\n', '\n').replace('\n', '\r\n')
-    return b'\xef\xbb\xbf' + s.encode('utf-8')
-
+with open(os.path.join(ROOT, 'out', 'BetterINQ.dll'), 'rb') as fp:
+    dll_bytes = fp.read()
 
 FILES = [
-    # (zip 里的路径, 内容)
-    (PLUG + 'BetterINQ.dll', open(os.path.join(ROOT, 'out', 'BetterINQ.dll'), 'rb').read()),
-    (DATA + '说明.txt', text_for_windows(os.path.join(ROOT, 'dist', '说明.txt'))),
-    (DATA + '第三方许可-Dear ImGui.txt', text_for_windows(os.path.join(ROOT, 'third_party', 'imgui', 'LICENSE.txt'))),
+    # 仅包含游戏实际加载的文件（说明与第三方许可保留在仓库 docs/ 与 third_party/ 中）
+    (PLUG + 'BetterINQ.dll', dll_bytes),
 ]
 
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -50,18 +43,13 @@ with zipfile.ZipFile(ZIP) as z:
             print('!! 少了 %s' % name); bad += 1
         elif hashlib.sha256(z.read(name)).digest() != hashlib.sha256(data).digest():
             print('!! 内容对不上 %s' % name); bad += 1
-    if any(n.lower().endswith('.ini') for n in names):
-        print('!! 混进了配置文件'); bad += 1
+    if any(n.lower().endswith(('.ini', '.txt', '.md')) for n in names):
+        print('!! 混进了非游戏加载文件'); bad += 1
     if z.testzip() is not None:
         print('!! zip 自检失败'); bad += 1
     dll = z.read(PLUG + 'BetterINQ.dll')
     if VER[1:].encode() not in dll or 'Better-IN-Q'.encode('utf-8') not in dll:
         print('!! DLL 里找不到版本号 %s，是不是没重新编译' % VER[1:]); bad += 1
-    doc = z.read(DATA + '说明.txt').decode('utf-8-sig')
-    if VER not in doc.splitlines()[0]:
-        print('!! 说明.txt 标题不是 %s' % VER); bad += 1
-    if '面板操作说明 / Panel Guide' not in doc or '\n中文\r\n' not in doc or '\nEnglish\r\n' not in doc:
-        print('!! 缺少中英双语面板操作说明'); bad += 1
 
 print('\n%s' % ('有问题' if bad else '打包完成，内容逐个校验通过'))
 sys.exit(1 if bad else 0)

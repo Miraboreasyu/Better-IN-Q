@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <xinput.h>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 
@@ -179,7 +180,7 @@ int main()
               b.sets[1].id == 2 && b.sets[1].name == "空的" && b.sets[1].equip.empty() &&
               b.sets[2].id == 3 && b.sets[2].name == "米拉", "全套一致（含空套装、重名套装）");
         {
-            std::ifstream in(rp.c_str(), std::ios::binary);
+            std::ifstream in(std::filesystem::path(rp), std::ios::binary);
             const std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             CHECK(txt.find("[Set.1]") != std::string::npos && txt.find("Name=米拉") != std::string::npos &&
                   txt.find("ActiveSet=2") != std::string::npos, "存盘写成 [Set.编号] + Name=");
