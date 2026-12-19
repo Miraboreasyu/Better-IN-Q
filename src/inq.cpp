@@ -441,6 +441,13 @@ void OnQuestLoad(Ctx* c)
         g.questId = qid;
     }
     // Y
+    // kQuestAcceptCmd (0x141141c40) checks [rbx + 0x2920] == 2 (Investigation mode) before reading
+    // qid at [rbx + 0x292C]. If the quest board was previously left on an investigation tab with
+    // [rbx + 0x2918] != 0 and [rbx + 0x2930] == 0xFFFFFFFF (-1), 0x14114a860 indexes
+    // rbx + 0x2B68 + (uint64_t)0xFFFFFFFF * 0x48 without bounds checking and crashes (0xC0000005).
+    if (Readable(rbx + 0x2920, sizeof(std::uint32_t)) && Rd<std::uint32_t>(rbx + 0x2920) == 2U) {
+        Wr<std::uint32_t>(rbx + 0x2920, 0U);
+    }
     Wr<std::uint32_t>(rbx + 0x292C, qid);
     Wr<std::uint64_t>(o + 0x2938, rbx);
     Wr<std::uint32_t>(o + 0x2940, 0xFFFFFFFF);
