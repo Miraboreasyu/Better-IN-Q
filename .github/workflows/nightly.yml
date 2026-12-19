@@ -34,8 +34,10 @@ jobs:
 
       - name: Package game-only release zip
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
         run: |
-          python tools/make_zip.py out -nightly
+          python -X utf8 tools/make_zip.py out -nightly
           $builtZip = Get-ChildItem "out\Better-IN-Q *-nightly.zip" | Select-Object -First 1
           if (-not $builtZip) { throw "No nightly zip produced by tools/make_zip.py" }
           Copy-Item -Force $builtZip.FullName "out\Better-IN-Q-nightly.zip"
