@@ -508,6 +508,10 @@ bool Install(const Config& cfg, std::string& report)
     std::size_t tl = 0;
     if (!hook::TextRange(EXE, tb, tl)) { report = "读不到游戏的代码段"; return false; }
 
+    // 趁游戏刚启动、±2GB 地址空间还干净时先抢占 16KB 近端 arena，避免等 1.5s 后被游戏堆/CoreCLR 挤满。
+    if (!hook::InitArena(tb, tb + tl)) { report = "在游戏模块附近要不到内存"; return false; }
+    Log("arena = %p", (void*)hook::ArenaBase());
+
     // Steam 的壳要等游戏自己把代码解开。等到固定点位的原始字节出现（最多 3 分钟）。
     struct Fixed { std::uintptr_t at; const char* bytes; const char* name; };
     const Fixed fixed[] = {
@@ -526,9 +530,6 @@ bool Install(const Config& cfg, std::string& report)
     }
     ::Sleep(1500);   // 让同时启动的别的模组先打完它们的补丁，再看现场
     Log("代码段就绪（等了 %llu ms）", (unsigned long long)(::GetTickCount64() - t0));
-
-    if (!hook::InitArena(tb, tb + tl)) { report = "在游戏模块附近要不到内存"; return false; }
-    Log("arena = %p", (void*)hook::ArenaBase());
 
     bool core = true;
     auto need = [&](bool ok, const char* name, const std::string& why) {
@@ -608,6 +609,7 @@ bool Install(const Config& cfg, std::string& report)
             Log("item departure: hook unavailable (%zu matches)",depart.size());
         } else Log("item departure: pre-depart hook installed");
     }
+    (void)hook::SealArena();
     ApplyOptions(cfg);
     g_ready = core;
     return core;

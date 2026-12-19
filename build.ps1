@@ -14,6 +14,7 @@ $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Out = "out"
 $Obj = "out\obj"
 $IM = "third_party\imgui"
+$MH = "third_party\mhw_hook"
 $Src = "src"
 $Tests = "tests"
 
@@ -82,17 +83,30 @@ $ImGuiObjs = @("imgui", "imgui_draw", "imgui_tables", "imgui_widgets",
              ForEach-Object { Join-Path $Obj "$_.obj" }
 $ImGuiCore = $ImGuiObjs[0..3]
 
+function Build-MhwHook {
+    foreach ($f in @("memory", "ctx_hook")) {
+        $code = Join-Path $MH "src\$f.cpp"
+        $objf = Join-Path $Obj "mhw_hook_$f.obj"
+        if ((Test-Path $objf) -and ((Get-Item $objf).LastWriteTime -ge (Get-Item $code).LastWriteTime)) { continue }
+        Write-Host "  cc mhw_hook/$f.cpp"
+        Compile ($Common + @("/c", "/I$MH\include", "/Fo$objf", $code))
+    }
+}
+
+$MhwHookObjs = @("memory", "ctx_hook") | ForEach-Object { Join-Path $Obj "mhw_hook_$_.obj" }
+
 # ---- 2. 插件 DLL ----
 if ($What -eq "dll" -or $What -eq "all") {
     Write-Host "==> BetterINQ.dll"
     Build-ImGui
+    Build-MhwHook
     $srcs = @("main", "inq", "api", "hook", "config", "input", "log",
               "ui", "gamedata", "overlay", "padfilter", "cursorfilter", "kbdfilter", "dinfilter",
               "hdr", "inqimport", "profile", "hangdump", "settings_transfer", "canteen_rules", "palico_rules", "palico_memory", "palico_apply",
               "i18n") |
             ForEach-Object { Join-Path $Src "$_.cpp" }
-    Compile ($Common + @("/LD", "/I$IM", "/Iinclude", "/Isrc", "/Fe$Out\BetterINQ.dll", "/Fo$Obj\") +
-        $srcs + $ImGuiObjs + @("/link", "/IMPLIB:$Obj\BetterINQ.lib") + $D3D11 + $WinLibs)
+    Compile ($Common + @("/LD", "/I$IM", "/I$MH\include", "/Iinclude", "/Isrc", "/Fe$Out\BetterINQ.dll", "/Fo$Obj\") +
+        $srcs + $MhwHookObjs + $ImGuiObjs + @("/link", "/IMPLIB:$Obj\BetterINQ.lib") + $D3D11 + $WinLibs)
     $dll = Join-Path $Out "BetterINQ.dll"
     if (-not (Test-Path $dll)) { throw "没生成 $dll" }
     Write-Host ("     {0}  {1:N0} 字节" -f $dll, (Get-Item $dll).Length)
@@ -102,6 +116,7 @@ if ($What -eq "dll" -or $What -eq "all") {
 if ($What -eq "test" -or $What -eq "all") {
     Write-Host "==> tests"
     Build-ImGui
+    Build-MhwHook
 
     # hook_test 的四个桩函数：GCC 用 hook_test.cpp 里的 asm(...)，MSVC 先用 ml64 汇编这个 .asm
     $hookAsm = Join-Path $Obj "hook_test_asm.obj"
@@ -109,22 +124,22 @@ if ($What -eq "test" -or $What -eq "all") {
     # /OPT:NOICF：MSVC 会把机器码完全一样的函数折叠成同一个地址（RpA{return 1;} 和 VfA{return 1;}），
     # 而测试里 vtA[] 正好填满了 VfA，于是 ReplaceModulePointers 会多找到十几处。测试是按「没有折叠」
     # 写的（MinGW 的 ld 默认不折叠），这里关掉折叠保持原意。
-    Compile ($Common + @("/Fo$Obj\", "/Fe$Out\hook_test.exe",
-        "$Tests\hook_test.cpp", $hookAsm, "$Src\hook.cpp") +
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Fe$Out\hook_test.exe",
+        "$Tests\hook_test.cpp", $hookAsm, "$Src\hook.cpp") + $MhwHookObjs +
         @("/link", "/OPT:NOICF") + $WinLibs)
 
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\gamedata_test.exe",
         "$Tests\gamedata_test.cpp", "$Src\gamedata.cpp", "$Src\i18n.cpp") +
         @("/link") + $WinLibs)
 
-    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\config_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\config_test.exe",
         "$Tests\config_test.cpp", "$Src\config.cpp", "$Src\input.cpp", "$Src\padfilter.cpp",
-        "$Src\hook.cpp", "$Src\log.cpp", "$Src\i18n.cpp") +
+        "$Src\hook.cpp", "$Src\log.cpp", "$Src\i18n.cpp") + $MhwHookObjs +
         @("/link") + $WinLibs)
 
-    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\cursor_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\cursor_test.exe",
         "$Tests\cursor_test.cpp", "$Src\cursorfilter.cpp", "$Src\hook.cpp", "$Src\log.cpp",
-        "$Src\i18n.cpp") +
+        "$Src\i18n.cpp") + $MhwHookObjs +
         @("/link") + $WinLibs)
 
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\profile_test.exe",
@@ -142,34 +157,34 @@ if ($What -eq "test" -or $What -eq "all") {
         $D3D11 + $WinLibs)
     if ($LASTEXITCODE -ne 0) { throw "hdr_test 编译失败" }
 
-    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\kbdfilter_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\kbdfilter_test.exe",
         "$Tests\kbdfilter_test.cpp", "$Src\kbdfilter.cpp", "$Src\hook.cpp", "$Src\log.cpp",
-        "$Src\i18n.cpp") +
+        "$Src\i18n.cpp") + $MhwHookObjs +
         @("/link") + $WinLibs)
 
     # 真建一个 DirectInput 键盘设备，换完虚表后调 GetDeviceState：挡的时候全是 0，不挡时和原来一样
-    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\dinfilter_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\dinfilter_test.exe",
         "$Tests\dinfilter_test.cpp", "$Src\dinfilter.cpp", "$Src\hook.cpp", "$Src\log.cpp",
-        "$Src\i18n.cpp") +
+        "$Src\i18n.cpp") + $MhwHookObjs +
         @("/link") + $WinLibs)
 
-    Compile ($Common + @("/Fo$Obj\", "/I$IM", "/Isrc", "/Fe$Out\ui_nav_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$IM", "/I$MH\include", "/Isrc", "/Fe$Out\ui_nav_test.exe",
         "$Tests\ui_nav_test.cpp", "$Src\ui.cpp", "$Src\gamedata.cpp", "$Src\config.cpp", "$Src\input.cpp",
         "$Src\padfilter.cpp", "$Src\hook.cpp", "$Src\log.cpp", "$Src\i18n.cpp", "$Src\canteen_rules.cpp", "$Src\palico_apply.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp") +
-        $ImGuiCore + @(Join-Path $Obj "imgui_impl_dx11.obj") +
+        $MhwHookObjs + $ImGuiCore + @(Join-Path $Obj "imgui_impl_dx11.obj") +
         @("/link") + @("d3d11.lib", "d3dcompiler.lib") + $WinLibs)
 
-    Compile ($Common + @("/Fo$Obj\", "/I$IM", "/Isrc", "/Fe$Out\overlay_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$IM", "/I$MH\include", "/Isrc", "/Fe$Out\overlay_test.exe",
         "$Tests\overlay_test.cpp", "$Src\overlay.cpp", "$Src\hdr.cpp", "$Src\padfilter.cpp", "$Src\ui.cpp",
         "$Src\gamedata.cpp", "$Src\config.cpp", "$Src\input.cpp", "$Src\log.cpp", "$Src\hook.cpp",
         "$Src\i18n.cpp", "$Src\canteen_rules.cpp") +
-        $ImGuiObjs + @("/link") + $D3D11 + $WinLibs + @("windowscodecs.lib", "xinput.lib"))
+        $MhwHookObjs + $ImGuiObjs + @("/link") + $D3D11 + $WinLibs + @("windowscodecs.lib", "xinput.lib"))
 
-    Compile ($Common + @("/Fo$Obj\", "/I$IM", "/Isrc", "/Fe$Out\overlay_dx12_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$IM", "/I$MH\include", "/Isrc", "/Fe$Out\overlay_dx12_test.exe",
         "$Tests\overlay_dx12_test.cpp", "$Src\hdr.cpp", "$Src\ui.cpp", "$Src\gamedata.cpp",
         "$Src\config.cpp", "$Src\input.cpp", "$Src\padfilter.cpp", "$Src\log.cpp", "$Src\hook.cpp",
         "$Src\i18n.cpp", "$Src\canteen_rules.cpp") +
-        $ImGuiObjs + @("/link") + @("d3d12.lib") + $D3D11 + $WinLibs + @("windowscodecs.lib"))
+        $MhwHookObjs + $ImGuiObjs + @("/link") + @("d3d12.lib") + $D3D11 + $WinLibs + @("windowscodecs.lib"))
 
     Compile ($Common + @("/Fo$Obj\", "/I$IM", "/Isrc", "/Fe$Out\window_chain_test.exe",
         "$Tests\window_chain_test.cpp", "$Src\hdr.cpp", "$Src\log.cpp", "$Src\i18n.cpp", "$Src\hangdump.cpp") +
@@ -182,9 +197,9 @@ if ($What -eq "test" -or $What -eq "all") {
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\runtime_state_test.exe",
         "$Tests\runtime_state_test.cpp") + @("/link"))
 
-    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\inq_equip_apply_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\inq_equip_apply_test.exe",
         "$Tests\inq_equip_apply_test.cpp", "$Src\config.cpp", "$Src\gamedata.cpp", "$Src\i18n.cpp", "$Src\hook.cpp", "$Src\canteen_rules.cpp", "$Src\palico_apply.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp") +
-        @("/link") + $WinLibs)
+        $MhwHookObjs + @("/link") + $WinLibs)
 
     Compile ($Common + @("/Fo$Obj\", "/I$IM", "/Isrc", "/Fe$Out\panel_gamepad_gate_test.exe",
         "$Tests\panel_gamepad_gate_test.cpp") + $ImGuiCore + @("/link") + $WinLibs)
@@ -192,9 +207,9 @@ if ($What -eq "test" -or $What -eq "all") {
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\restart_watchdog_test.exe",
         "$Tests\restart_watchdog_test.cpp") + @("/link"))
 
-    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\inq_restart_watchdog_test.exe",
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\inq_restart_watchdog_test.exe",
         "$Tests\inq_restart_watchdog_test.cpp", "$Src\config.cpp", "$Src\gamedata.cpp", "$Src\i18n.cpp", "$Src\hook.cpp", "$Src\canteen_rules.cpp", "$Src\palico_apply.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp") +
-        @("/link") + $WinLibs)
+        $MhwHookObjs + @("/link") + $WinLibs)
 
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\settings_transfer_test.exe",
         "$Tests\settings_transfer_test.cpp", "$Src\settings_transfer.cpp", "$Src\config.cpp", "$Src\profile.cpp", "$Src\gamedata.cpp", "$Src\i18n.cpp", "$Src\log.cpp") +
@@ -208,8 +223,8 @@ if ($What -eq "test" -or $What -eq "all") {
 
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\palico_rules_test.exe", "$Tests\palico_rules_test.cpp", "$Src\palico_rules.cpp") + @("/link"))
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\palico_memory_test.exe", "$Tests\palico_memory_test.cpp", "$Src\palico_memory.cpp") + @("/link"))
-    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\palico_apply_test.exe", "$Tests\palico_apply_test.cpp", "$Src\palico_apply.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp", "$Src\hook.cpp") + @("/link"))
-    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\palico_loadout_call_test.exe", "$Tests\palico_loadout_call_test.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp", "$Src\hook.cpp") + @("/link"))
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\palico_apply_test.exe", "$Tests\palico_apply_test.cpp", "$Src\palico_apply.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp", "$Src\hook.cpp") + $MhwHookObjs + @("/link"))
+    Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\palico_loadout_call_test.exe", "$Tests\palico_loadout_call_test.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp", "$Src\hook.cpp") + $MhwHookObjs + @("/link"))
     Compile ($Common + @("/Fo$Obj\", "/Iinclude", "/Isrc", "/Fe$Out\api_test.exe",
         "$Tests\api_test.cpp", "$Src\api.cpp", "$Src\config.cpp", "$Src\gamedata.cpp", "$Src\log.cpp",
         "$Src\i18n.cpp", "$Src\settings_transfer.cpp", "$Src\profile.cpp") +
