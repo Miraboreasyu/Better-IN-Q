@@ -1,0 +1,108 @@
+name: Nightly Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-nightly:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Build BetterINQ.dll (MSVC x64 /MT)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File build.ps1 dll
+
+      - name: Package game-only release zip
+        shell: pwsh
+        run: |
+          python tools/make_zip.py out -nightly
+          $builtZip = Get-ChildItem "out\Better-IN-Q *-nightly.zip" | Select-Object -First 1
+          if (-not $builtZip) { throw "No nightly zip produced by tools/make_zip.py" }
+          Copy-Item -Force $builtZip.FullName "out\Better-IN-Q-nightly.zip"
+
+      - name: Compute checksums and changelog
+        id: meta
+        shell: pwsh
+        run: |
+          $shortSha = git rev-parse --short=7 HEAD
+          $fullSha  = git rev-parse HEAD
+          $hookSha  = git -C third_party/mhw_hook rev-parse --short=7 HEAD
+          $utcTime  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+          $dllHash  = (Get-FileHash "out\BetterINQ.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash  = (Get-FileHash "out\Better-IN-Q-nightly.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $dllSize  = (Get-Item "out\BetterINQ.dll").Length
+          $zipSize  = (Get-Item "out\Better-IN-Q-nightly.zip").Length
+
+          $lastTag = git describe --tags --abbrev=0 --exclude "nightly" 2>$null
+          if ($lastTag) {
+              $changes = git log "$lastTag..HEAD" --no-merges --pretty=format:"- %h %s"
+          } else {
+              $changes = git log -n 10 --no-merges --pretty=format:"- %h %s"
+          }
+          if (-not $changes) { $changes = "- $shortSha (manual rebuild)" }
+
+          $sinceLabel = if ($lastTag) { $lastTag } else { "previous commits" }
+          $changeLines = if ($changes -is [array]) { $changes -join "`n" } else { [string]$changes }
+
+          $notes = @(
+              "Automated nightly build from ``main`` (``$fullSha``)."
+              ""
+              "- **Built at**: $utcTime"
+              "- **Commit**: ``$shortSha`` (``mhw_hook`` @ ``$hookSha``)"
+              "- **Archive contents**: ``nativePC/plugins/BetterINQ.dll`` only (extract to MHW root or drag into Mod Manager; does not overwrite existing ``BetterINQ.ini``)"
+              ""
+              "### Checksums (SHA-256)"
+              "- ``Better-IN-Q-nightly.zip`` ($zipSize B): ``$zipHash``"
+              "- ``BetterINQ.dll`` ($dllSize B): ``$dllHash``"
+              ""
+              "### Changes since $sinceLabel"
+              $changeLines
+          ) -join "`n"
+          Set-Content -Path "out\nightly_notes.md" -Value $notes -Encoding utf8
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Better-IN-Q-nightly-${{ steps.meta.outputs.short_sha }}
+          path: out/Better-IN-Q-nightly.zip
+          retention-days: 14
+
+      - name: Update rolling nightly tag and pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f nightly ${{ github.sha }}
+          git push -f origin refs/tags/nightly
+
+          $title = "Better-IN-Q Nightly (${{ steps.meta.outputs.short_sha }})"
+          gh release view nightly *> $null
+          if ($LASTEXITCODE -eq 0) {
+              gh release upload nightly "out\Better-IN-Q-nightly.zip" --clobber
+              gh release edit nightly --prerelease --latest=false --title "$title" --notes-file "out\nightly_notes.md"
+          } else {
+              gh release create nightly "out\Better-IN-Q-nightly.zip" --prerelease --latest=false --title "$title" --notes-file "out\nightly_notes.md"
+          }
