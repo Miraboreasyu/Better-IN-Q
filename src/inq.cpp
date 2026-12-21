@@ -156,7 +156,59 @@ void WarnUnsafeEquipOnce()
                   "クエスト中の装備変更はセッションがクラッシュする恐れがあるため、アイテムセットのみ変更します。装備を変更する場合はテントをご利用ください。"));
 }
 
-enum MsgBit : std::uint32_t { kMsgEquip = 1, kMsgQuest = 2, kMsgCant = 4, kMsgWindow = 8, kMsgNoQuest = 16 };
+enum MsgBit : std::uint32_t {
+    kMsgEquip = 1,
+    kMsgQuest = 2,
+    kMsgCant = 4,
+    kMsgWindow = 8,
+    kMsgNoQuest = 16,
+    kMsgNetError = 32
+};
+
+// Pure read-only predicates verified against MHW:I 15.23 sMhGUI::update (0x141ad9d20)
+// and sMhNetwork offline popup flow (0x141b046b0 / 0x140257196).
+// Safe on both game-thread hooks and the worker thread.
+bool IsNetworkErrorWindowOpenOrQueued()
+{
+    const std::uintptr_t gui = P(pUiBase);
+    if (!gui) return false;
+    if (Readable(gui + kGuiNetErrorQueueCount, sizeof(std::uint32_t)) &&
+        Rd<std::uint32_t>(gui + kGuiNetErrorQueueCount) != 0)
+        return true;
+    if (Readable(gui + kGuiNetErrorWindowOpen, 1) &&
+        Rd<std::uint8_t>(gui + kGuiNetErrorWindowOpen) != 0)
+        return true;
+    if (Readable(gui + kGuiPluralNetWindowOpen, 1) &&
+        Rd<std::uint8_t>(gui + kGuiPluralNetWindowOpen) != 0)
+        return true;
+    // Live checks close the same-frame gap before sMhGUI::update refreshes 0x146C1/0x146C5.
+    const std::uintptr_t errWin = P(gui + kGuiNetErrorWindow);
+    if (errWin && Readable(errWin + 0xC, 1) && (Rd<std::uint8_t>(errWin + 0xC) & 0xEU) != 0 &&
+        Readable(errWin + 0x2298, sizeof(std::uint32_t)) &&
+        (Rd<std::uint32_t>(errWin + 0x2298) & 0x80000011U) != 0)
+        return true;
+    const std::uintptr_t pluralWin = P(gui + kGuiPluralNetWindow);
+    if (pluralWin && Readable(pluralWin + 0xC, 1) && (Rd<std::uint8_t>(pluralWin + 0xC) & 0xEU) != 0) {
+        if (Readable(pluralWin + 0x2298, sizeof(std::uint32_t)) &&
+            (Rd<std::uint32_t>(pluralWin + 0x2298) & 0x80000011U) != 0)
+            return true;
+        if (Readable(pluralWin + 0x2C68, sizeof(std::uint64_t)) &&
+            Rd<std::uint64_t>(pluralWin + 0x2C68) > 0)
+            return true;
+    }
+    return false;
+}
+
+bool IsOfflineTransitionPending()
+{
+    const std::uintptr_t net = P(pMhNetwork);
+    return net && Readable(net + kNetOfflinePopupPending, 1) &&
+           Rd<std::uint8_t>(net + kNetOfflinePopupPending) != 0;
+}
+
+// Tracks the exact uGUITicketWindow instance armed with BIQ's kQuestAcceptCmd
+// so a concurrent network error can disarm only our own injected accept.
+std::atomic<std::uintptr_t> g_armedAcceptObj{0};
 
 inline void SetMsgBit(std::uint32_t bit) noexcept
 {
@@ -167,6 +219,38 @@ inline std::uint32_t TakeMsgBits() noexcept
 {
     return static_cast<std::uint32_t>(
         ::InterlockedExchange(reinterpret_cast<volatile LONG*>(&g.message), 0));
+}
+
+void AbortForNetworkError()
+{
+    g.optResetOnly = 0;
+    g.equipLoadout = 0;
+    g.palicoLoadout = 0;
+    g.restart = 0;
+    SetMsgBit(kMsgNetError);
+}
+
+void DisarmInjectedQuestAccept(std::uintptr_t o)
+{
+    if (!o) return;
+    if (!Readable(o + 0x2930, 8) || !Readable(o + 0x2968, 8) || !Readable(o + 0x2AC8, 4))
+        return;
+    if (Rd<std::uint64_t>(o + 0x2930) != kQuestAcceptCmd ||
+        Rd<std::uint64_t>(o + 0x2968) != o + 0x2930)
+        return;
+    // Clear callable pointer before 0x141efc2a0 invokes it, then set a tiny
+    // positive timer so the native loop skips the callback and calls FUN_141fb7cc0(o, 0).
+    // Note: o+0x2930 is inline storage inside o, so zeroing o+0x2968 does not leak.
+    Wr<std::uint64_t>(o + 0x2968, 0);
+    Wr<std::uint64_t>(o + 0x2930, 0);
+    Wr<float>(o + 0x2AC8, 0.0001f);
+}
+
+const char* NetworkErrorCancelText()
+{
+    return i18n::Tr("Better-IN-Q：检测到网络错误，已取消自动重开（返回据点后可再试）",
+                    "Better-IN-Q: network error detected; auto-restart cancelled (retry after returning to hub)",
+                    "Better-IN-Q：ネットワークエラーを検出したため自動再開を中止しました（拠点に戻ってから再試行できます）");
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +377,7 @@ void OnApplyResetAndEquip(Ctx* c)
 
     // ---------------- 重开 ----------------
     if (g.restart != 1) return;
+    if (IsNetworkErrorWindowOpenOrQueued()) { AbortForNetworkError(); return; }
     const std::uintptr_t ui = Ui();
     if (!ui) { CantQ(); return; }
     const std::uintptr_t load = P(ui + 0x20);
@@ -300,6 +385,7 @@ void OnApplyResetAndEquip(Ctx* c)
     const std::uintptr_t q = P(pQuest);
     if (!q) { CantQ(); return; }
     const std::uint32_t st = Rd<std::uint32_t>(q + 0x38);
+    const bool offlinePending = IsOfflineTransitionPending();
 
     if (st == 4) {                                                     // skipR：结算画面
         if (Rd<std::uint32_t>(q + 0x58) != 4) { CantQ(); return; }
@@ -314,6 +400,7 @@ void OnApplyResetAndEquip(Ctx* c)
     }
     // 在据点 / 调查：只重置没有可重置的任务，直接收工（不然会顺着去接任务）
     if (st == 1 || st == 0xD) {
+        if (offlinePending) { AbortForNetworkError(); return; }
         // The original DLL calls the game's apply routine itself. Do not infer
         // success from this callback's timing, or apply during an expedition.
         if (g.palicoLoadout > 0) {
@@ -348,8 +435,11 @@ void OnApplyResetAndEquip(Ctx* c)
     // optioncheck（CT：Restart+6 = 这一次只重置，用过就清掉）
     const bool resetOnly = g.optResetOnly != 0;
     g.optResetOnly = 0;
-    std::int32_t nextRestart = resetOnly ? 0 : 3;   // 只重置：触发游戏的复位之后就收工，不接任务、不出发
-    if (!resetOnly && !(g.optAcceptOnly == 1 || g.optReset == 1)) nextRestart = 2;   // 直接重开：拦住回据点
+    // With a pending offline-mode popup (sMhNetwork+0x51C17), allow exiting the
+    // quest back to the hub cleanly, but never skip the hub or auto-reaccept.
+    std::int32_t nextRestart = (resetOnly || offlinePending) ? 0 : 3;   // 只重置：触发游戏的复位之后就收工，不接任务、不出发
+    if (!resetOnly && !offlinePending && !(g.optAcceptOnly == 1 || g.optReset == 1)) nextRestart = 2;   // 直接重开：拦住回据点
+    if (!resetOnly && offlinePending) SetMsgBit(kMsgNetError);
     g.restart = nextRestart;
 
     // ifquest：死了的话先补满血、把动作清零，免得重置卡在倒地状态
@@ -391,7 +481,30 @@ void OnQuestLoad(Ctx* c)
     const std::uintptr_t o = c->rcx;
     const std::uintptr_t ui = Ui();
 
+    const bool netErr = IsNetworkErrorWindowOpenOrQueued() || IsOfflineTransitionPending();
+    if (g_armedAcceptObj.load(std::memory_order_acquire) == o) {
+        const bool stillArmed = Readable(o + 0x2930, 8) && Readable(o + 0x2968, 8) &&
+                                Rd<std::uint64_t>(o + 0x2930) == kQuestAcceptCmd &&
+                                Rd<std::uint64_t>(o + 0x2968) == o + 0x2930;
+        if (!stillArmed) {
+            g_armedAcceptObj.store(0, std::memory_order_release);
+        } else if (netErr) {
+            DisarmInjectedQuestAccept(o);
+            g_armedAcceptObj.store(0, std::memory_order_release);
+            g.restart = 0;
+            SetMsgBit(kMsgNetError);
+            return;
+        }
+    }
+
+    if (g.restart == 2 && netErr) {
+        g.restart = 0;
+        SetMsgBit(kMsgNetError);
+        return;
+    }
+
     if (g.restart == 4) {                                              // goquest
+        if (netErr) { g.restart = 0; SetMsgBit(kMsgNetError); return; }
         const std::uintptr_t r = ui ? P(ui + 0x3B8) : 0;
         if (!r) return;
         c->rax = r;
@@ -408,6 +521,7 @@ void OnQuestLoad(Ctx* c)
         return;
     }
     if (g.restart != 3 || !ui) return;
+    if (netErr) { g.restart = 0; SetMsgBit(kMsgNetError); return; }
 
     const std::uintptr_t load = P(ui + 0x20);
     c->rax = load;
@@ -416,11 +530,13 @@ void OnQuestLoad(Ctx* c)
     const std::uintptr_t q = P(pQuest);
     c->rbx = pb;
     c->rax = q;
+    if (!q || !Readable(q + 0x38, 4)) return;
+    const std::uint32_t st = Rd<std::uint32_t>(q + 0x38);
+    // Never inject quest accept while quest teardown/post-quest is still running (even in direct restart).
+    if (st != 1 && st != 0xD) return;
     if (g.optReset | g.optAcceptOnly) {                                // word [Restart+4] != 0
-        const std::uint32_t st = Rd<std::uint32_t>(q + 0x38);
-        if (st == 1) { if (Rd<std::uint32_t>(pb + 0x1138) != 3) return; }      // 据点：等角色站稳
-        else if (st == 0xD) { if (Rd<std::uint32_t>(pb + 0x10F0) != 3) return; } // 调查：同上
-        else return;
+        if (st == 1) { if (!pb || Rd<std::uint32_t>(pb + 0x1138) != 3) return; }      // 据点：等角色站稳
+        else if (st == 0xD) { if (!pb || Rd<std::uint32_t>(pb + 0x10F0) != 3) return; } // 调查：同上
     }
     // checkaccept
     const bool acceptOnly = g.optAcceptOnly == 1;
@@ -456,6 +572,7 @@ void OnQuestLoad(Ctx* c)
     Wr<std::uint64_t>(o + 0x2930, kQuestAcceptCmd);
     Wr<std::uint8_t>(o + 0x2298, 0xC9);
     Wr<std::uint32_t>(o + 0x1D04, 2);
+    g_armedAcceptObj.store(o, std::memory_order_release);
     c->rax = kQuestAcceptCmd;
 }
 
@@ -1148,6 +1265,7 @@ void RequestRestart(const Config& cfg)
         return;
     }
     if (g.restart != 0) return;
+    if (IsNetworkErrorWindowOpenOrQueued()) { Chat(NetworkErrorCancelText()); return; }
     // 重开将按当前 Active 配置排队，不能在重开完后再补套旧的面板选择。
     g_pendingEquipApply.store(0, std::memory_order_release);
     g_externalAllowInQuest.store(false, std::memory_order_release);
@@ -1185,6 +1303,7 @@ void RequestResetOnly()
         return;
     }
     if (g.restart != 0) return;
+    if (IsNetworkErrorWindowOpenOrQueued()) { Chat(NetworkErrorCancelText()); return; }
     g_restartItemFromHub.store(false, std::memory_order_release);
     g_restartDepartureItem.store(0, std::memory_order_release);
     g_itemEntry.BeginReset(false, SaveSlot());
@@ -1396,6 +1515,100 @@ bool CheckRestartWatchdog(const Config& cfg, std::uint64_t now)
                               "Better-IN-Q：再開処理が停止したため安全にリセットしました。再試行できます"));
     return recover;
 }
+// Recover from the MHW:I 15.23 sQuest::update case 7 softlock (0x141b61303):
+// if sQuest::LeaveQuest zeroes +0x54/+0x58 while +0x38 is 5/6/7, case 7 loops
+// forever checking (sQuest+0x58 < 4). Writing +0x58 = 6 routes case 7 through
+// 0x141b6149c -> ExitQuest (FUN_141b51fb0 returns early for 0x58 == 6) -> hub.
+bool g_stuckTeardownTiming = false;
+std::uint64_t g_stuckTeardownSince = 0;
+constexpr std::uint64_t kStuckTeardownTimeoutMs = 2000;
+
+bool IsStuckQuestTeardown(std::uintptr_t q)
+{
+    if (!q || !Readable(q + 0x38, 4) || !Readable(q + 0x4C, 4) ||
+        !Readable(q + 0x54, 4) || !Readable(q + 0x58, 4) ||
+        !Readable(q + 0x291D4, 4))
+        return false;
+    return Rd<std::uint32_t>(q + 0x38) == 7U &&
+           Rd<std::uint32_t>(q + 0x4C) == 0xFFFFFFFFU &&
+           Rd<std::uint32_t>(q + 0x54) == 0U &&
+           Rd<std::uint32_t>(q + 0x58) < 4U &&
+           Rd<std::uint32_t>(q + 0x291D4) <= 8U;
+}
+
+bool CheckNetworkErrorCancel(const Config& cfg)
+{
+    if (!cfg.enabled || !Enabled()) return false;
+    const int stage = g.restart;
+    if (stage == 0) return false;
+    const bool modalOpen = IsNetworkErrorWindowOpenOrQueued();
+    const bool offlinePending = IsOfflineTransitionPending();
+    if (!modalOpen && !offlinePending) return false;
+    // Allow g.restart == 1 with only offlinePending (no active error modal) to
+    // proceed to OnApplyResetAndEquip, which performs a safe reset back to hub.
+    if (stage == 1 && !modalOpen) return false;
+
+    const bool wasEnabled = Enabled();
+    CloseAndDrain();
+    const bool modalNow = IsNetworkErrorWindowOpenOrQueued();
+    const bool offlineNow = IsOfflineTransitionPending();
+    const bool cancel = cfg.enabled && wasEnabled && g.restart != 0 &&
+                        (modalNow || (offlineNow && g.restart >= 2));
+    if (cancel) {
+        RestoreRadial();
+        ClearPendingAfterDrain();
+        Log("network error guard: cancelled restart stage %d (modal=%d offline=%d)",
+            stage, modalNow ? 1 : 0, offlineNow ? 1 : 0);
+    }
+    if (wasEnabled) OpenEntrances();
+    if (cancel) Chat(NetworkErrorCancelText());
+    return cancel;
+}
+
+bool CheckStuckQuestTeardown(const Config& cfg, std::uint64_t now)
+{
+    if (!cfg.enabled || !Enabled() || !g_ready || IsNetworkErrorWindowOpenOrQueued()) {
+        g_stuckTeardownTiming = false;
+        g_stuckTeardownSince = 0;
+        return false;
+    }
+    const std::uintptr_t q = P(pQuest);
+    if (!IsStuckQuestTeardown(q)) {
+        g_stuckTeardownTiming = false;
+        g_stuckTeardownSince = 0;
+        return false;
+    }
+    if (!g_stuckTeardownTiming || now < g_stuckTeardownSince) {
+        g_stuckTeardownTiming = true;
+        g_stuckTeardownSince = now;
+        return false;
+    }
+    if (now - g_stuckTeardownSince < kStuckTeardownTimeoutMs) return false;
+
+    const bool wasEnabled = Enabled();
+    CloseAndDrain();
+    bool recovered = false;
+    const std::uintptr_t qNow = P(pQuest);
+    if (cfg.enabled && wasEnabled && !IsNetworkErrorWindowOpenOrQueued() && IsStuckQuestTeardown(qNow)) {
+        RestoreRadial();
+        ClearPendingAfterDrain();
+        const std::uint32_t prevResEnd = Rd<std::uint32_t>(qNow + 0x58);
+        const std::uint32_t dest = Rd<std::uint32_t>(qNow + 0x291D4);
+        if (dest == 2U || dest == 3U || dest == 8U)
+            Wr<std::uint32_t>(qNow + 0x291D4, 5U); // return to hub instead of broken quest map
+        Wr<std::uint32_t>(qNow + 0x58, 6U);
+        recovered = true;
+        Log("network error recovery: sQuest stuck at stage=7 qid=-1 result=0/%u; triggered clean hub exit (prev dest=%u)",
+            prevResEnd, dest);
+    }
+    g_stuckTeardownTiming = false;
+    g_stuckTeardownSince = 0;
+    if (wasEnabled) OpenEntrances();
+    if (recovered) Chat(i18n::Tr("Better-IN-Q：检测到断线导致的任务退出卡死，已触发安全返回据点",
+                                 "Better-IN-Q: detected disconnect quest-exit softlock; triggering safe return to hub",
+                                 "Better-IN-Q：回線切断によるクエスト終了スタックを検出したため、拠点への安全な帰還を実行しました"));
+    return recovered;
+}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1403,7 +1616,10 @@ bool CheckRestartWatchdog(const Config& cfg, std::uint64_t now)
 // ---------------------------------------------------------------------------
 void Tick(const Config& cfg)
 {
-    if (CheckRestartWatchdog(cfg, ::GetTickCount64())) return;
+    const std::uint64_t tickNow = ::GetTickCount64();
+    if (CheckNetworkErrorCancel(cfg)) return;
+    if (CheckStuckQuestTeardown(cfg, tickNow)) return;
+    if (CheckRestartWatchdog(cfg, tickNow)) return;
     ActiveCall call;
     if (!call) return;
     // Restoration is bound to the saved slot, not today's UI chain. Even when
@@ -1554,6 +1770,7 @@ void Tick(const Config& cfg)
         if (m & kMsgNoQuest) ChatOnce(ChatNotice::NoQuest, i18n::Tr("Better-IN-Q：现在不在任务里，没有可重置的",
                                            "Better-IN-Q: not in a quest, nothing to reset",
                                            "Better-IN-Q：クエスト中ではないのでリセットできません"));
+        if (m & kMsgNetError) Chat(NetworkErrorCancelText());
     }
 }
 

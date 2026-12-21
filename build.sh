@@ -80,6 +80,7 @@ if [ "$WHAT" = "test" ] || [ "$WHAT" = "all" ]; then
     g++ $COMMON -I$IM -Isrc -o out/panel_gamepad_gate_test.exe tests/panel_gamepad_gate_test.cpp $IMGUI_CORE $WINLIBS
     g++ $COMMON -Isrc -o out/restart_watchdog_test.exe tests/restart_watchdog_test.cpp
     g++ $COMMON -I$MH/include -Isrc -o out/inq_restart_watchdog_test.exe tests/inq_restart_watchdog_test.cpp src/config.cpp src/gamedata.cpp src/i18n.cpp src/hook.cpp src/canteen_rules.cpp src/palico_apply.cpp src/palico_memory.cpp src/palico_rules.cpp $MHW_HOOK_OBJS $WINLIBS
+    g++ $COMMON -I$MH/include -Isrc -o out/inq_network_error_test.exe tests/inq_network_error_test.cpp src/config.cpp src/gamedata.cpp src/i18n.cpp src/hook.cpp src/canteen_rules.cpp src/palico_apply.cpp src/palico_memory.cpp src/palico_rules.cpp $MHW_HOOK_OBJS $WINLIBS
     g++ $COMMON -Isrc -o out/settings_transfer_test.exe tests/settings_transfer_test.cpp src/settings_transfer.cpp src/config.cpp src/profile.cpp src/gamedata.cpp src/i18n.cpp src/log.cpp $WINLIBS
     g++ $COMMON -Isrc -o out/chat_once_test.exe tests/chat_once_test.cpp tests/chat_once_other.cpp
     g++ $COMMON -Isrc -o out/canteen_rules_test.exe tests/canteen_rules_test.cpp src/canteen_rules.cpp
@@ -91,7 +92,7 @@ if [ "$WHAT" = "test" ] || [ "$WHAT" = "all" ]; then
 
     for t in hook_test gamedata_test config_test cursor_test kbdfilter_test hdr_test profile_test inqimport_test \
              dinfilter_test ui_nav_test window_chain_test ime_test runtime_state_test restart_watchdog_test \
-             inq_restart_watchdog_test inq_equip_apply_test panel_gamepad_gate_test settings_transfer_test \
+             inq_restart_watchdog_test inq_network_error_test inq_equip_apply_test panel_gamepad_gate_test settings_transfer_test \
              chat_once_test canteen_rules_test palico_rules_test palico_memory_test palico_apply_test \
              palico_loadout_call_test api_test; do
         ./out/$t.exe

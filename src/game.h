@@ -38,6 +38,15 @@ constexpr std::uintptr_t pFood      = EXE + 0x500ECA0;    // 猫饭
 constexpr std::uintptr_t pPlayerA   = EXE + 0x50EC7E8;    // +108 → 玩家
 constexpr std::uintptr_t pPlayerB   = EXE + 0x50EC750;    // +108 → 玩家（据点状态）
 constexpr std::uintptr_t pPlayerRoot = EXE + 0x50139A0;   // 和模组制作器同一个：+50 = 玩家实体（在场景里）
+constexpr std::uintptr_t pMhNetwork = EXE + 0x51C46B8;    // sMhNetwork::Instance (verified 0x14025718f / 0x141b0c3c2)
+
+// ---- sMhGUI / sMhNetwork 网络错误与弹窗状态（15.23 汇编核验）----
+constexpr std::size_t kGuiNetErrorQueueCount  = 0x13D50;  // uint32: queued alerts for uGUINetworkErrorWindow (0x141ad9fe2)
+constexpr std::size_t kGuiNetErrorWindow      = 0x13D78;  // uGUINetworkErrorWindow* (0x141ad9fea)
+constexpr std::size_t kGuiPluralNetWindow     = 0x13DC0;  // uGUIPluralNetworkWindow* (0x141ada10e)
+constexpr std::size_t kGuiNetErrorWindowOpen  = 0x146C1;  // uint8: cached open flag (0x141ada0a1)
+constexpr std::size_t kGuiPluralNetWindowOpen = 0x146C5;  // uint8: cached open flag (0x141ada146)
+constexpr std::size_t kNetOfflinePopupPending = 0x51C17;  // uint8: pending offline-mode popup (0x141b046b0 / 0x140257196)
 
 // ---- 游戏里的函数/虚表（CT 里直接写成 exe+偏移的那些）----
 constexpr std::uintptr_t kVtEquipApply   = EXE + 0x30CB600;
