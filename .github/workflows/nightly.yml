@@ -103,8 +103,8 @@ jobs:
           $title = "Better-IN-Q Nightly (${{ steps.meta.outputs.short_sha }})"
           gh release view nightly *> $null
           if ($LASTEXITCODE -eq 0) {
-              gh release upload nightly "out\Better-IN-Q-nightly.zip" --clobber
-              gh release edit nightly --prerelease --latest=false --title "$title" --notes-file "out\nightly_notes.md"
-          } else {
-              gh release create nightly "out\Better-IN-Q-nightly.zip" --prerelease --latest=false --title "$title" --notes-file "out\nightly_notes.md"
+              # Recreate (without deleting tag) so published_at refreshes and nightly stays on top.
+              gh release delete nightly --yes
+              if ($LASTEXITCODE -ne 0) { throw "Failed to delete previous nightly release" }
           }
+          gh release create nightly "out\Better-IN-Q-nightly.zip" --target ${{ github.sha }} --prerelease --latest=false --title "$title" --notes-file "out\nightly_notes.md"
