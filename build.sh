@@ -44,7 +44,7 @@ if [ "$WHAT" = "dll" ] || [ "$WHAT" = "all" ]; then
         src/ui.cpp src/gamedata.cpp src/overlay.cpp src/padfilter.cpp src/cursorfilter.cpp \
         src/kbdfilter.cpp src/dinfilter.cpp src/hdr.cpp src/inqimport.cpp src/profile.cpp \
         src/hangdump.cpp src/settings_transfer.cpp src/canteen_rules.cpp src/palico_rules.cpp \
-        src/palico_memory.cpp src/palico_apply.cpp src/i18n.cpp \
+        src/palico_memory.cpp src/palico_apply.cpp src/audio_fix.cpp src/i18n.cpp \
         $MHW_HOOK_OBJS $IMGUI_ALL $D3DLIBS $WINLIBS
     ls -l out/BetterINQ.dll
 fi

@@ -102,7 +102,7 @@ if ($What -eq "dll" -or $What -eq "all") {
     Build-MhwHook
     $srcs = @("main", "inq", "api", "hook", "config", "input", "log",
               "ui", "gamedata", "overlay", "padfilter", "cursorfilter", "kbdfilter", "dinfilter",
-              "hdr", "inqimport", "profile", "hangdump", "settings_transfer", "canteen_rules", "palico_rules", "palico_memory", "palico_apply",
+              "hdr", "inqimport", "profile", "hangdump", "settings_transfer", "canteen_rules", "palico_rules", "palico_memory", "palico_apply", "audio_fix",
               "i18n") |
             ForEach-Object { Join-Path $Src "$_.cpp" }
     Compile ($Common + @("/LD", "/I$IM", "/I$MH\include", "/Iinclude", "/Isrc", "/Fe$Out\BetterINQ.dll", "/Fo$Obj\") +
