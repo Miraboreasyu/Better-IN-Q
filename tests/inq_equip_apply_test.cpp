@@ -141,7 +141,7 @@ int main()
     }
     // pQuest and pFood share one 64KiB allocation. Use real mapped pointers,
     // never a fake classifier seam, for request and hook-side safety checks.
-    std::vector<unsigned char> save(0xB0), slot(0x140500), base(0x10000), ui(0x400),
+    std::vector<unsigned char> save(0xB0), slot(0x140500), base(0x15000), ui(0x400),
         load(0x1D10), equipUi(0x3000), pageUi(0x300), indexUi(0x300), objects(0x2B40),
         food(0x1A00), quest(0x100), itemUi(0x100);
     auto At = [](std::vector<unsigned char>& v) { return reinterpret_cast<std::uintptr_t>(v.data()); };

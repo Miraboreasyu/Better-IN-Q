@@ -26,7 +26,7 @@ int main()
     Config cfg;
     cfg.enabled = true;
     if (!MapGlobal(game::pUiBase) || !MapGlobal(game::pSave)) return 2;
-    std::vector<unsigned char> base(0x300), ui(0x400), load(0x1D10), slot(0x140500);
+    std::vector<unsigned char> base(0x15000), ui(0x400), load(0x1D10), slot(0x140500);
     auto At = [](std::vector<unsigned char>& v) { return reinterpret_cast<std::uintptr_t>(v.data()); };
     Put(game::pUiBase, At(base)); Put(At(base) + 0x278, At(ui));
     Put(At(ui) + 0x20, At(load));
