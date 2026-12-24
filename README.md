@@ -61,8 +61,8 @@ Better-IN-Q 只在界面、bug 修复和使用体验上做了优化，没有参�
 ## 安装（玩家）
 
 1. 先装好 Stracker's Loader（游戏根目录要有 `dinput8.dll` 和 `loader.dll`）。
-2. 下载 Release 里的 `Better-IN-Q v0.7.7.zip`，用狩技 MOD 盒子安装，或者直接解压到游戏根目录。
-3. 进游戏，回到据点时聊天框出现「Better-IN-Q 0.7.7 已就绪」就装好了。
+2. 下载 Release 里的 `Better-IN-Q v1.0.0b.zip`，用狩技 MOD 盒子安装，或者直接解压到游戏根目录。
+3. 进游戏，回到据点时聊天框出现「Better-IN-Q 1.0.0b 已就绪」就装好了。
 
 卸载：删除 `nativePC\plugins\BetterINQ.dll` 即可（配置和日志在 `nativePC\plugins\BetterINQ\`，不需要可一并删除）。
 
