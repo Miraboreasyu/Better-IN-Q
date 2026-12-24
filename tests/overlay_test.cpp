@@ -24,6 +24,7 @@ namespace ui {
 void DebugFocusSearch();
 void DebugFocusHotkey(bool pad);
 void DebugFocusSettingsTransfer(bool importing);
+void DebugSetSettingsTab(int tab);
 void DebugFocusPickEntry(const wchar_t* name);
 bool DebugSettingsConfirm();
 }
@@ -327,15 +328,50 @@ int wmain(int argc, wchar_t** argv)
         frame(0.25f, 0.35f, 0.25f);
     }
 
-    // 看样子用：设置页拉到底（快捷键那几格），以及从设置页切回主页途中的一帧
+    // 看样子用：设置页三个标签页（按固定步长推进展开动画到完全静止，确保顶部图标与底栏完整可见）
+    auto settlePanel = [&]() {
+        for (int i = 0; i < 35; ++i) {
+            ::Sleep(16);
+            frame(0.25f, 0.35f, 0.25f);
+        }
+    };
     ui::DebugGo(6, 0);
-    for (int i = 0; i < 20; ++i) frame(0.25f, 0.35f, 0.25f);
-    for (ImGuiWindow* w : GImGui->Windows)
-        if (std::strstr(w->Name, "/##content_")) ImGui::SetScrollY(w, w->ScrollMax.y);
-    for (int i = 0; i < 3; ++i) {
-        if (i == 2) g_shot = out + L"\\overlay_settings.png";
+    ui::DebugSetSettingsTab(0);
+    settlePanel();
+    g_shot = out + L"\\overlay_settings.png";
+    frame(0.25f, 0.35f, 0.25f);
+    ui::DebugSetSettingsTab(1);
+    settlePanel();
+    g_shot = out + L"\\overlay_settings_controls.png";
+    frame(0.25f, 0.35f, 0.25f);
+    ui::DebugSetSettingsTab(2);
+    settlePanel();
+    g_shot = out + L"\\overlay_settings_data.png";
+    frame(0.25f, 0.35f, 0.25f);
+    // Capture update-check failure state scrolled to bottom of Data & Updates.
+    g_model.updateState = 4;
+    g_model.updateError = "HTTP 403";
+    g_model.updateLatest.clear();
+    g_model.updateUrl.clear();
+    for (int i = 0; i < 4; ++i) {
+        for (ImGuiWindow* w : GImGui->Windows)
+            if (std::strstr(w->Name, "/##content_")) ImGui::SetScrollY(w, w->ScrollMax.y);
         frame(0.25f, 0.35f, 0.25f);
     }
+    g_shot = out + L"\\overlay_settings_update_failed.png";
+    frame(0.25f, 0.35f, 0.25f);
+    g_model.updateState = 0;
+    g_model.updateError.clear();
+    // Capture restyled Clear All confirmation modal.
+    ui::DebugFocusClearAll();
+    frame(0.25f, 0.35f, 0.25f);
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, true); frame(0.25f, 0.35f, 0.25f);
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Enter, false); frame(0.25f, 0.35f, 0.25f);
+    for (int i = 0; i < 4; ++i) frame(0.25f, 0.35f, 0.25f);
+    g_shot = out + L"\\overlay_clear_confirm.png";
+    frame(0.25f, 0.35f, 0.25f);
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true); frame(0.25f, 0.35f, 0.25f);
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false); frame(0.25f, 0.35f, 0.25f);
     // 看样子用：套装列表里按 X / F 弹出的改名框
     ui::DebugGo(2, 0);
     for (int i = 0; i < 6; ++i) frame(0.25f, 0.35f, 0.25f);

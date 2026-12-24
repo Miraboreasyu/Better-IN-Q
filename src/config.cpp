@@ -156,6 +156,12 @@ std::string Render(const Config& c, bool includeApi = true)
     o += kv("Language", c.language, i18n::Tr("界面语言 zh / en / ja，auto = 跟系统界面语言",
                                             "UI language: zh / en / ja, auto = follow the system UI language",
                                             "表示言語 zh / en / ja、auto = OS の表示言語に従う"));
+    o += kv("UpdateChannel", c.updateChannel, i18n::Tr("更新提示通道：release / prerelease / nightly（仅检查并打开网页，不自动下载）",
+                                                       "Update check channel: release / prerelease / nightly (notify only, never auto-downloads)",
+                                                       "更新通知チャンネル：release / prerelease / nightly（通知とページ表示のみ）"));
+    o += kv("CheckUpdateOnStart", num(c.checkUpdateOnStart), i18n::Tr("1 = 启动时静默检查一次更新（默认 0，仅在设置页手动点检查）",
+                                                                      "1 = check for updates once on startup (default 0, manual only)",
+                                                                      "1 = 起動時に 1 回だけ更新を確認（既定 0、手動のみ）"));
     if (c.debug) o += kv("Debug", num(c.debug), "");
     o += "\r\n[Debug]\r\n";
     o += i18n::Tr("; 排查用：关掉指定的过滤器（pad / cursor / kbd / din / overlay，逗号分隔；all = 前四个）。\r\n"
@@ -694,6 +700,8 @@ bool ParseConfigText(const std::string& text, Config& cfg, std::string& err)
             else if (k == "QuickBlackout") cfg.quickBlackout = Bool(v);
             else if (k == "PanelOpacity") cfg.panelOpacity = n < 30 ? 30 : (n > 100 ? 100 : n);
             else if (k == "Language") cfg.language = v;
+            else if (k == "UpdateChannel") cfg.updateChannel = (v == "prerelease" || v == "nightly") ? v : "release";
+            else if (k == "CheckUpdateOnStart") cfg.checkUpdateOnStart = Bool(v);
             else if (k == "Hdr") cfg.hdr = v;
             else if (k == "SdrNits") cfg.sdrNits = n < 80 ? 80 : (n > 10000 ? 10000 : n);
             else if (k == "Debug") cfg.debug = n;

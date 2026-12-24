@@ -37,14 +37,24 @@ Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-ar
 
 New-Item -ItemType Directory -Force -Path $Obj | Out-Null
 
+$BuildSha = ""
+try {
+    $gitOut = (& git rev-parse --short=7 HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $gitOut) { $BuildSha = ($gitOut | Select-Object -First 1).Trim() }
+} catch {}
+if ($BuildSha -notmatch '^[0-9a-fA-F]{7,40}$') { $BuildSha = "" }
+
+$BuildInfo = Join-Path $Obj "build_info.h"
+Set-Content -Path $BuildInfo -Encoding ASCII -Value ("#pragma once`n#define BIQ_BUILD_SHA `"$BuildSha`"")
+
 # /utf-8：源码是 UTF-8 无 BOM，不加这个中文会被按 GBK 读成乱码
 # /MT  ：静态链接 CRT，对应 build.sh 的 -static，DLL 不带 VC 运行库依赖
 # /MP  ：多个 .cpp 并行编译
-$Common = @("/nologo", "/utf-8", "/std:c++17", "/O2", "/EHsc", "/MT", "/W3", "/MP")
+$Common = @("/nologo", "/utf-8", "/std:c++17", "/O2", "/EHsc", "/MT", "/W3", "/MP", "/I$Obj")
 
 # MinGW 的 ld 会默认带上 user32 之类，MSVC 得一个个写出来
 $WinLibs = @("kernel32.lib", "user32.lib", "gdi32.lib", "shell32.lib", "ole32.lib", "uuid.lib",
-              "dinput8.lib", "dxguid.lib", "advapi32.lib")
+              "dinput8.lib", "dxguid.lib", "advapi32.lib", "winhttp.lib")
 $D3D11   = @("d3d11.lib", "d3dcompiler.lib", "dxgi.lib", "dwmapi.lib", "imm32.lib")
 
 # cl 把错误写到 stderr，而 PowerShell 5.1 在 $ErrorActionPreference = "Stop" 时
@@ -102,7 +112,7 @@ if ($What -eq "dll" -or $What -eq "all") {
     Build-MhwHook
     $srcs = @("main", "inq", "api", "hook", "config", "input", "log",
               "ui", "gamedata", "overlay", "padfilter", "cursorfilter", "kbdfilter", "dinfilter",
-              "hdr", "inqimport", "profile", "hangdump", "settings_transfer", "canteen_rules", "palico_rules", "palico_memory", "palico_apply", "audio_fix",
+              "hdr", "inqimport", "profile", "hangdump", "settings_transfer", "canteen_rules", "palico_rules", "palico_memory", "palico_apply", "audio_fix", "update_checker",
               "i18n") |
             ForEach-Object { Join-Path $Src "$_.cpp" }
     Compile ($Common + @("/LD", "/I$IM", "/I$MH\include", "/Iinclude", "/Isrc", "/Fe$Out\BetterINQ.dll", "/Fo$Obj\") +
@@ -228,6 +238,9 @@ if ($What -eq "test" -or $What -eq "all") {
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\earfix_test.exe",
         "$Tests\earfix_test.cpp") + @("/link") + $WinLibs)
 
+    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\update_checker_test.exe",
+        "$Tests\update_checker_test.cpp", "$Src\update_checker.cpp") + @("/link") + $WinLibs)
+
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\palico_rules_test.exe", "$Tests\palico_rules_test.cpp", "$Src\palico_rules.cpp") + @("/link"))
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\palico_memory_test.exe", "$Tests\palico_memory_test.cpp", "$Src\palico_memory.cpp") + @("/link"))
     Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\palico_apply_test.exe", "$Tests\palico_apply_test.cpp", "$Src\palico_apply.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp", "$Src\hook.cpp") + $MhwHookObjs + @("/link"))
@@ -238,7 +251,7 @@ if ($What -eq "test" -or $What -eq "all") {
         @("/link") + $WinLibs)
     $fail = 0
     foreach ($t in @("hook_test", "gamedata_test", "config_test", "cursor_test", "kbdfilter_test", "hdr_test", "profile_test", "inqimport_test",
-                     "dinfilter_test", "ui_nav_test", "window_chain_test", "ime_test", "runtime_state_test", "restart_watchdog_test", "inq_restart_watchdog_test", "inq_network_error_test", "inq_equip_apply_test", "panel_gamepad_gate_test", "settings_transfer_test", "chat_once_test", "canteen_rules_test", "earfix_test", "palico_rules_test", "palico_memory_test", "palico_apply_test", "palico_loadout_call_test", "api_test")) {
+                     "dinfilter_test", "ui_nav_test", "window_chain_test", "ime_test", "runtime_state_test", "restart_watchdog_test", "inq_restart_watchdog_test", "inq_network_error_test", "inq_equip_apply_test", "panel_gamepad_gate_test", "settings_transfer_test", "chat_once_test", "canteen_rules_test", "earfix_test", "update_checker_test", "palico_rules_test", "palico_memory_test", "palico_apply_test", "palico_loadout_call_test", "api_test")) {
         Write-Host "  run $t.exe"
         & (Join-Path $Out "$t.exe")
         if ($LASTEXITCODE -ne 0) { $fail = $fail + 1 }

@@ -49,6 +49,8 @@ struct Config {
 
     // 面板
     std::string language = "zh";  // 界面语言 zh / en / ja，auto = 跟系统界面语言
+    std::string updateChannel = "release";  // 更新提示通道：release / prerelease / nightly
+    bool checkUpdateOnStart = false;        // 启动时静默检查一次更新（仅提示、不下载，默认关）
     int debug = 0;
     bool debugForceQuit = true;   // [Debug] ForceQuit：窗口销毁后若进程还不退，主动结束它（默认开）
     bool debugPalicoProbe = false;  // [Debug] PalicoProbe：只记录随从装备应用函数的调用时机、不改任何东西

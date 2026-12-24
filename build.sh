@@ -8,10 +8,15 @@ fi
 cd "$(dirname "$0")"
 mkdir -p out/obj
 WHAT="${1:-all}"
-COMMON="-O2 -std=c++17 -static -static-libgcc -static-libstdc++ -Wall -Wno-unused-function"
+BUILD_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || true)"
+case "$BUILD_SHA" in
+    *[!0-9a-fA-F]*|??????|?????|????|???|??|?) BUILD_SHA="" ;;
+esac
+printf '#pragma once\n#define BIQ_BUILD_SHA "%s"\n' "$BUILD_SHA" > out/obj/build_info.h
+COMMON="-O2 -std=c++17 -static -static-libgcc -static-libstdc++ -Wall -Wno-unused-function -Iout/obj"
 IM=third_party/imgui
 MH=third_party/mhw_hook
-WINLIBS="-lkernel32 -luser32 -lgdi32 -lshell32 -lole32 -luuid -ldinput8 -ldxguid -ladvapi32"
+WINLIBS="-lkernel32 -luser32 -lgdi32 -lshell32 -lole32 -luuid -ldinput8 -ldxguid -ladvapi32 -lwinhttp"
 D3DLIBS="-ld3d11 -ld3dcompiler -ldxgi -ldwmapi -limm32"
 
 # ImGui 本体和三个后端只在源码变了时重编
@@ -44,7 +49,7 @@ if [ "$WHAT" = "dll" ] || [ "$WHAT" = "all" ]; then
         src/ui.cpp src/gamedata.cpp src/overlay.cpp src/padfilter.cpp src/cursorfilter.cpp \
         src/kbdfilter.cpp src/dinfilter.cpp src/hdr.cpp src/inqimport.cpp src/profile.cpp \
         src/hangdump.cpp src/settings_transfer.cpp src/canteen_rules.cpp src/palico_rules.cpp \
-        src/palico_memory.cpp src/palico_apply.cpp src/audio_fix.cpp src/i18n.cpp \
+        src/palico_memory.cpp src/palico_apply.cpp src/audio_fix.cpp src/update_checker.cpp src/i18n.cpp \
         $MHW_HOOK_OBJS $IMGUI_ALL $D3DLIBS $WINLIBS
     ls -l out/BetterINQ.dll
 fi
@@ -85,6 +90,7 @@ if [ "$WHAT" = "test" ] || [ "$WHAT" = "all" ]; then
     g++ $COMMON -Isrc -o out/chat_once_test.exe tests/chat_once_test.cpp tests/chat_once_other.cpp
     g++ $COMMON -Isrc -o out/canteen_rules_test.exe tests/canteen_rules_test.cpp src/canteen_rules.cpp
     g++ $COMMON -Isrc -o out/earfix_test.exe tests/earfix_test.cpp
+    g++ $COMMON -Isrc -o out/update_checker_test.exe tests/update_checker_test.cpp src/update_checker.cpp $WINLIBS
     g++ $COMMON -Isrc -o out/palico_rules_test.exe tests/palico_rules_test.cpp src/palico_rules.cpp
     g++ $COMMON -Isrc -o out/palico_memory_test.exe tests/palico_memory_test.cpp src/palico_memory.cpp
     g++ $COMMON -I$MH/include -Isrc -o out/palico_apply_test.exe tests/palico_apply_test.cpp src/palico_apply.cpp src/palico_memory.cpp src/palico_rules.cpp src/hook.cpp $MHW_HOOK_OBJS
@@ -94,7 +100,7 @@ if [ "$WHAT" = "test" ] || [ "$WHAT" = "all" ]; then
     for t in hook_test gamedata_test config_test cursor_test kbdfilter_test hdr_test profile_test inqimport_test \
              dinfilter_test ui_nav_test window_chain_test ime_test runtime_state_test restart_watchdog_test \
              inq_restart_watchdog_test inq_network_error_test inq_equip_apply_test panel_gamepad_gate_test settings_transfer_test \
-             chat_once_test canteen_rules_test earfix_test palico_rules_test palico_memory_test palico_apply_test \
+             chat_once_test canteen_rules_test earfix_test update_checker_test palico_rules_test palico_memory_test palico_apply_test \
              palico_loadout_call_test api_test; do
         ./out/$t.exe
     done

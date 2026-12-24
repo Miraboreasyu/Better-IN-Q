@@ -41,6 +41,7 @@
 #include "overlay.h"
 #include "padfilter.h"
 #include "ui.h"
+#include "update_checker.h"
 
 LONG WINAPI OnCrash(EXCEPTION_POINTERS* info);   // 定义在文件末尾（DllMain 旁边）
 
@@ -52,7 +53,14 @@ volatile LONG g_teardown = 0;   // 窗口已销毁/进程在退出，这时候�
 // 窗口已经没了、我们正在收尾：异常处理器从此一律不碰（见 OnCrash）。
 std::atomic<bool> g_exiting{false};
 std::atomic<long> g_inCrash{0};
-const char* const kVersion = "1.0.0b";
+const char* const kVersion = "1.0.0";
+#if __has_include("build_info.h")
+#include "build_info.h"
+#endif
+#ifndef BIQ_BUILD_SHA
+#define BIQ_BUILD_SHA ""
+#endif
+const char* const kBuildCommit = BIQ_BUILD_SHA;
 
 // 主循环线程和游戏渲染线程（画面板）共用，都要先拿这把锁
 std::mutex g_mx;
@@ -365,6 +373,13 @@ DWORD WINAPI Worker(LPVOID)
                        "Better-IN-Q: the restart hook did not install, see BetterINQ.log",
                        "Better-IN-Q：再開機能を組み込めませんでした。BetterINQ.log を見てください"));
 
+    bool updateStartupStarted = false;
+    bool updateNotified = false;
+    if (g_cfg.checkUpdateOnStart) {
+        updateStartupStarted = true;
+        update_checker::StartCheck(update_checker::ParseChannel(g_cfg.updateChannel), kVersion, kBuildCommit);
+    }
+
     // dinfilter 默认不自己建设备（会让进程多一路 DirectInput，键盘鼠标整体变钝）；
     std::vector<Filter> filters;
     if (!off.pad) filters.push_back({"padfilter", padfilter::Install, padfilter::Installed});
@@ -390,6 +405,7 @@ DWORD WINAPI Worker(LPVOID)
             // 窗口没了说明游戏正在收尾：趁 D3D 设备还活着，自己先把手上的引用和
             // ImGui 后端放掉，别让游戏的析构去等我们，也别拖到 DLL_PROCESS_DETACH 那一刻。
             Log("worker: 游戏窗口已经销毁，提前收尾");
+            update_checker::Stop();
             g_exiting = true;      // 异常处理器从此闭嘴：退出路径上任何文件 IO 都可能把别人等死
             if (vehHandle) { ::RemoveVectoredExceptionHandler(vehHandle); vehHandle = nullptr; }
             // 线程栈诊断先挂上：万一我们自己的收尾卡住，4 秒 / 8.5 秒的对比 dump 在 ForceQuit（10 秒）前完成
@@ -522,6 +538,36 @@ DWORD WINAPI Worker(LPVOID)
                 m.reqExportSettings = false;
                 pendingExportCfg = g_cfg;
                 pendingExportDir = m.backupsDir;
+            }
+            if (m.reqResetUpdate) {
+                m.reqResetUpdate = false;
+                updateStartupStarted = false;
+                updateNotified = false;
+                update_checker::Reset();
+            }
+            if (m.reqCheckUpdate) {
+                m.reqCheckUpdate = false;
+                updateNotified = false;
+                update_checker::StartCheck(update_checker::ParseChannel(g_cfg.updateChannel), kVersion, kBuildCommit);
+            }
+            if (m.reqOpenUpdateUrl) {
+                m.reqOpenUpdateUrl = false;
+                if (!m.updateUrl.empty()) update_checker::OpenReleaseUrl(m.updateUrl);
+            }
+            {
+                const auto us = update_checker::GetStatus();
+                m.updateState = static_cast<int>(us.state);
+                m.updateLatest = us.latestVersion;
+                m.updateUrl = us.latestUrl;
+                m.updateError = us.error;
+                m.updateUnknownCommit = us.unknownLocalCommit;
+                if (updateStartupStarted && !updateNotified && us.state == update_checker::State::UpdateAvailable) {
+                    updateNotified = true;
+                    Chat(i18n::Fmt(i18n::Tr("Better-IN-Q：发现新版本 %s（可在设置页打开下载页）",
+                                            "Better-IN-Q: update available: %s (open link in Settings)",
+                                            "Better-IN-Q：新バージョン %s があります（設定からページを開けます）"),
+                                   us.latestVersion.c_str()));
+                }
             }
             if (m.reqImportSettings) {
                 m.reqImportSettings = false;
@@ -1086,6 +1132,7 @@ DWORD WINAPI Worker(LPVOID)
         FlushChat();
         ::Sleep(16);
     }
+    update_checker::Stop();
     return 0;
 }
 

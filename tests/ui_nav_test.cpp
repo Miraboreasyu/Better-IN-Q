@@ -1053,7 +1053,11 @@ static void TestContextHints()
           "real hotkey-to-sidebar transition clears capture context");
     Press(ImGuiKey_GamepadDpadRight);
     for (int n = 0; n < 16 && ui::DebugHintText().find("adjust") == std::string::npos; ++n)
-        Press(ImGuiKey_GamepadDpadDown);
+        Press(ImGuiKey_GamepadDpadUp);
+    if (ui::DebugHintText().find("adjust") == std::string::npos) {
+        for (int n = 0; n < 16 && ui::DebugHintText().find("adjust") == std::string::npos; ++n)
+            Press(ImGuiKey_GamepadDpadDown);
+    }
     CheckCompactFooter("sidebar-to-slider");
     CHECK(DisplayedHintContains("Adjust") && !DisplayedHintContains("Capture"),
           "actual slider groups clear previous hotkey context");
@@ -1061,7 +1065,7 @@ static void TestContextHints()
           ui::DebugHintText().find("capture hotkey") == std::string::npos,
           "real sidebar-to-opacity navigation replaces hotkey with slider hints");
     for (int n = 0; n < 8 && !ui::DebugSidebarFocused(); ++n) Press(ImGuiKey_GamepadDpadLeft);
-    Press(ImGuiKey_GamepadDpadUp); Press(ImGuiKey_GamepadDpadUp); // Settings -> Meals -> Loadouts
+    Press(ImGuiKey_GamepadDpadUp); Press(ImGuiKey_GamepadDpadUp); Press(ImGuiKey_GamepadDpadUp); // Controls -> General -> Meals -> Loadouts
     Press(ImGuiKey_GamepadDpadRight);
     CHECK(ui::DebugPage() == 2 && ui::DebugHintText().find("X rename") != std::string::npos &&
           ui::DebugHintText().find("adjust") == std::string::npos &&
@@ -2477,6 +2481,7 @@ int main()
     Press(ImGuiKey_GamepadFaceDown);
     Frame();
     CHECK(ui::DebugClearStage() == 1 && !c.sets.empty(), "清空：第一层确认还不动数据（第 %d 层）", ui::DebugClearStage());
+    Press(ImGuiKey_GamepadDpadRight);
     Press(ImGuiKey_GamepadFaceDown);
     Frame();
     CHECK(ui::DebugClearStage() == 2 && !c.sets.empty(), "清空：第二层确认之前也不动数据（第 %d 层）", ui::DebugClearStage());

@@ -254,7 +254,7 @@ bool Focused() { return ImGui::IsItemFocused() && NavVisible(); }
 // ---------------------------------------------------------------------------
 //  线条图标（在 c 为中心、半边长 r 的方块里画）
 // ---------------------------------------------------------------------------
-enum Icon { kIcRefresh, kIcSearch, kIcShield, kIcBowl, kIcFlag, kIcGear, kIcBack, kIcPlus };
+enum Icon { kIcRefresh, kIcSearch, kIcShield, kIcBowl, kIcFlag, kIcGear, kIcBack, kIcPlus, kIcSliders, kIcDb };
 
 void DrawIcon(ImDrawList* dl, Icon ic, ImVec2 c, float r, ImU32 col)
 {
@@ -309,6 +309,22 @@ void DrawIcon(ImDrawList* dl, Icon ic, ImVec2 c, float r, ImU32 col)
     case kIcPlus:
         dl->AddLine(P(-0.6f, 0.0f), P(0.6f, 0.0f), col, t);
         dl->AddLine(P(0.0f, -0.6f), P(0.0f, 0.6f), col, t);
+        break;
+    case kIcSliders:
+        for (int i = 0; i < 3; ++i) {
+            const float yy = (i - 1) * 0.56f;
+            const float kx = (i == 0) ? -0.32f : (i == 1 ? 0.30f : -0.10f);
+            dl->AddLine(P(-0.72f, yy), P(0.72f, yy), col, t);
+            dl->AddCircleFilled(P(kx, yy), r * 0.20f, col, 12);
+        }
+        break;
+    case kIcDb:
+        dl->AddRect(P(-0.68f, -0.68f), P(0.68f, 0.68f), col, r * 0.22f, 0, t);
+        dl->AddLine(P(-0.68f, -0.22f), P(0.68f, -0.22f), col, t);
+        dl->AddLine(P(-0.68f, 0.22f), P(0.68f, 0.22f), col, t);
+        dl->AddCircleFilled(P(-0.40f, -0.45f), r * 0.09f, col, 8);
+        dl->AddCircleFilled(P(-0.40f, 0.0f), r * 0.09f, col, 8);
+        dl->AddCircleFilled(P(-0.40f, 0.45f), r * 0.09f, col, 8);
         break;
     }
 }
@@ -1523,38 +1539,68 @@ void ClearAllButton(Model& m)
         ImGui::OpenPopup("confirm_clear");
     }
     if (g_focusClearAll) { g_focusClearAll = false; FocusItem(); }
-    if (ImGui::BeginPopup("confirm_clear")) {
+    ImGui::SetNextWindowPos(ImVec2((g_panelMin.x + g_panelMax.x) * 0.5f, (g_panelMin.y + g_panelMax.y) * 0.5f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(372 * S, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26 * S, 26 * S));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 20 * S);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f * S);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.125f, 0.105f, 0.08f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.89f, 0.76f, 0.48f, 0.25f));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.02f, 0.015f, 0.01f, 0.5f));
+    const bool open = ImGui::BeginPopupModal("confirm_clear", nullptr,
+                                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(3);
+    if (open) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float cw = ImGui::GetContentRegionAvail().x;
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float ir = 24 * S;
+        const ImVec2 ic(p.x + cw * 0.5f, p.y + ir);
+        dl->AddCircleFilled(ic, ir, IM_COL32(232, 140, 110, 36));
+        DrawTrash(dl, ic, 12 * S, kWarn);
+        ImGui::Dummy(ImVec2(cw, ir * 2 + 16 * S));
         if (stage <= 1) {
-            Text(fReg, szBody, kText,
-                 i18n::Tr("要清空所有套装和猫饭吗？", "Clear every set and meal?", "セットと猫飯をすべて消しますか？"));
-            ImGui::Dummy(ImVec2(0, 4 * S));
-            Text(fReg, szSmall, kFaint,
-                 i18n::Tr("清完之后可以用上面的「从原版 IN-Q 导入」重新搬一份",
-                          "import a fresh copy afterwards",
-                          "このあと上の「旧 IN-Q から取り込む」で入れ直せます"),
-                 true);
+            CenterLine(fBold, szBody * 1.15f, kTitle,
+                       i18n::Tr("要清空所有套装和猫饭吗？", "Clear every set and meal?", "セットと猫飯をすべて消しますか？"));
+            ImGui::Dummy(ImVec2(0, 6 * S));
+            CenterLine(fReg, szSmall, kMuted,
+                       i18n::Tr("清完之后可以用上面的「从原版 IN-Q 导入」重新搬一份",
+                                "import a fresh copy afterwards",
+                                "このあと上の「旧 IN-Q から取り込む」で入れ直せます"));
         } else {
-            Text(fReg, szBody, kWarn,
-                 i18n::Tr("清空之后恢复不了，确定吗？", "This cannot be undone.",
-                          "元に戻せません。本当に消しますか？"));
-            ImGui::Dummy(ImVec2(0, 4 * S));
-            Text(fReg, szSmall, kFaint,
-                 i18n::Tr("套装、猫饭和它们的编号都会归零", "sets, meals and counters all reset",
-                          "セット・猫飯とその番号がすべて消えます"),
-                 true);
+            CenterLine(fBold, szBody * 1.15f, kWarn,
+                       i18n::Tr("清空之后恢复不了，确定吗？", "This cannot be undone.",
+                                "元に戻せません。本当に消しますか？"));
+            ImGui::Dummy(ImVec2(0, 6 * S));
+            CenterLine(fReg, szSmall, kMuted,
+                       i18n::Tr("套装、猫饭和它们的编号都会归零", "sets, meals and counters all reset",
+                                "セット・猫飯とその番号がすべて消えます"));
         }
-        ImGui::Dummy(ImVec2(0, 6 * S));
-        const float bw = 220 * S;
-        if (stage <= 1) {
-            if (PillButton("##clear_next", i18n::Tr("继续", "Continue", "続ける"), bw, 40 * S, kDanger)) stage = 2;
-            ImGui::Dummy(ImVec2(0, 4 * S));
-            if (PillButton("##clear_cancel", i18n::Tr("取消", "Cancel", "キャンセル"), bw, 40 * S, kSecondary)) {
-                stage = 0;
-                ImGui::CloseCurrentPopup();
-            }
-        } else {
-            // 按钮 ID 与第一层保持一致：不然内容一换，手柄焦点就丢了，还得再推一下摇杆
-            if (PillButton("##clear_next", i18n::Tr("清空", "Clear", "すべて消す"), bw, 40 * S, kDanger)) {
+        ImGui::Dummy(ImVec2(0, 22 * S));
+        const float gap = 12 * S, bw = std::floor((cw - gap) * 0.5f), bh = 44 * S;
+        const bool cancel = PillButton("##clear_cancel", i18n::Tr("取消", "Cancel", "キャンセル"), bw, bh, kSecondary);
+        if (ImGui::IsWindowAppearing()) {
+            ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+            ImGui::SetNavCursorVisible(true);
+        }
+        ImGui::SameLine(0, gap);
+        // 按钮 ID 与第一层保持一致：不然内容一换，手柄焦点就丢了，还得再推一下摇杆
+        const bool confirm = PillButton("##clear_next",
+                                        stage <= 1 ? i18n::Tr("继续", "Continue", "続ける")
+                                                   : i18n::Tr("清空", "Clear", "すべて消す"),
+                                        bw, bh, kDangerSolid);
+        const bool back = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        const bool act = confirm && !cancel && !back && !ImGui::IsWindowAppearing();
+        if (cancel || back) {
+            stage = 0;
+            ImGui::CloseCurrentPopup();
+        } else if (act) {
+            if (stage <= 1) {
+                stage = 2;
+            } else {
                 c.ClearLoadouts();      // 套装/猫饭/编号/当前选中一起归零
                 m.reqApplyEquip = true; // 同时撤销尚在等待安全落点的旧装备请求
                 m.reqSave = true;
@@ -1562,13 +1608,10 @@ void ClearAllButton(Model& m)
                 ImGui::CloseCurrentPopup();
                 Log("ui: 清空了所有套装和猫饭");
             }
-            ImGui::Dummy(ImVec2(0, 4 * S));
-            if (PillButton("##clear_cancel", i18n::Tr("取消", "Cancel", "キャンセル"), bw, 40 * S, kSecondary)) {
-                stage = 0;
-                ImGui::CloseCurrentPopup();
-            }
         }
         ImGui::EndPopup();
+    } else if (stage != 0) {
+        stage = 0;
     }
 }
 
@@ -2283,6 +2326,7 @@ bool g_pickSettings = false;
 std::wstring g_settingsPending;
 bool g_settingsConfirmOpen = false;
 int g_debugTransferFocus = 0;
+int g_settingsTab = 0;        // 0 General, 1 Controls & Display, 2 Data & Updates
 ImVec2 g_settingsExportMin, g_settingsExportMax;
 std::wstring g_debugPickFocus;
 std::wstring g_pickDir;
@@ -2674,127 +2718,144 @@ void RenamePopup(Model& m)
 void PageSettings(Model& m)
 {
     Config& c = *m.cfg;
-    PageHeader(i18n::Tr("设置", "Settings", "設定"), nullptr, false);
-    // 装载态 / 卸载态：卸载态暂停 IN-Q 重开/套装/猫饭逻辑，只保留面板。
-    // 启动时打入的兼容修复/转场常量补丁不动态回写，避免覆盖后装模组。
-    Text(fReg, szSmall, kFaint, i18n::Tr("插件状态", "Plugin state", "プラグインの状態"));
-    ImGui::Dummy(ImVec2(0, 2 * S));
-    if (RadioRow("##st0", i18n::Tr("装载态", "Loaded", "使用中"),
-                 i18n::Tr("功能正常生效", "everything on", "機能あり"), c.enabled)) {
-        if (!c.enabled) { c.enabled = true; m.reqSave = true; }
+    static int s_lastTab = -1;
+    if (s_lastTab != g_settingsTab) {
+        if (s_lastTab >= 0) ImGui::SetScrollY(0.0f);
+        s_lastTab = g_settingsTab;
+        g_contentH[kSettings] = 0; // re-measure height for the new section
     }
-    if (RadioRow("##st1", i18n::Tr("卸载态", "Unloaded", "停止中"),
-                 i18n::Tr("暂停重开/套装/猫饭，只保留面板", "pause features, keep panel", "再開・セット・食事を停止、パネルのみ"), !c.enabled)) {
-        if (c.enabled) { c.enabled = false; m.reqSave = true; }
-    }
-    if (g_focusState) { g_focusState = false; FocusItem(); }
-    ImGui::Dummy(ImVec2(0, 10 * S));
+    const char* const title = g_settingsTab == 0
+        ? i18n::Tr("常规", "General", "一般")
+        : g_settingsTab == 1
+              ? i18n::Tr("界面与按键", "Controls", "画面と操作")
+              : i18n::Tr("数据与更新", "Data & Updates", "データと更新");
+    PageHeader(title, nullptr, false);
 
-
-    Text(fReg, szSmall, kFaint, i18n::Tr("语言", "Language", "言語"));
-    ImGui::Dummy(ImVec2(0, 2 * S));
-    {
-        // 语言名不翻译：界面读不懂的时候就靠这行找回来
-        static const char* const kNames[3] = {"中文", "English", "日本語"};
-        static const char* const kCodes[3] = {"zh", "en", "ja"};
-        const int cur = i18n::Current();
-        const float lw = (ImGui::GetContentRegionAvail().x - 2 * 8 * S) / 3.0f;
-        for (int i = 0; i < 3; ++i) {
-            if (i) ImGui::SameLine(0, 8 * S);
-            const bool on = cur == i;
-            if (PillButton(i ? (std::string("##lg") + std::to_string(i)).c_str() : "##lg0", kNames[i], lw, 40 * S,
-                           on ? kPrimary : kSecondary)) {
-                c.language = kCodes[i];
-                i18n::Set(i18n::FromString(c.language));
-                m.reqSave = true;
+    if (g_settingsTab == 0) {
+        // ---- Section 0: 常规 ----
+        Text(fReg, szSmall, kFaint, i18n::Tr("语言", "Language", "言語"));
+        ImGui::Dummy(ImVec2(0, 2 * S));
+        {
+            // 语言名不翻译：界面读不懂的时候就靠这行找回来
+            static const char* const kNames[3] = {"中文", "English", "日本語"};
+            static const char* const kCodes[3] = {"zh", "en", "ja"};
+            const int cur = i18n::Current();
+            const float lw = (ImGui::GetContentRegionAvail().x - 2 * 8 * S) / 3.0f;
+            for (int i = 0; i < 3; ++i) {
+                if (i) ImGui::SameLine(0, 8 * S);
+                const bool on = cur == i;
+                if (PillButton(i ? (std::string("##lg") + std::to_string(i)).c_str() : "##lg0", kNames[i], lw, 38 * S,
+                               on ? kPrimary : kSecondary)) {
+                    c.language = kCodes[i];
+                    i18n::Set(i18n::FromString(c.language));
+                    m.reqSave = true;
+                }
             }
         }
-    }
-    ImGui::Dummy(ImVec2(0, 10 * S));
+        ImGui::Dummy(ImVec2(0, 6 * S));
 
-    Text(fReg, szSmall, kFaint, i18n::Tr("重开方式", "Restart mode", "再開方法"));
-    ImGui::Dummy(ImVec2(0, 2 * S));
-    const int mode = c.acceptOnly ? 2 : (c.reset ? 1 : 0);
-    if (RadioRow("##m0", i18n::Tr("直接重开", "Restart directly", "直接再開"), nullptr, mode == 0)) { c.reset = false; c.acceptOnly = false; m.reqSave = true; }
-    if (mode == 0) FocusDefault();
-    if (RadioRow("##m1", i18n::Tr("重置后回据点再接", "Reset, go to base, accept again", "リセットして拠点で再受注"), nullptr, mode == 1)) { c.reset = true; c.acceptOnly = false; m.reqSave = true; }
-    if (mode == 1) FocusDefault();
-    if (RadioRow("##m2", i18n::Tr("只接任务，不出发", "Accept only, do not depart", "受注のみ、出発しない"), nullptr, mode == 2)) { c.reset = false; c.acceptOnly = true; m.reqSave = true; }
-    if (mode == 2) FocusDefault();
-    ImGui::Dummy(ImVec2(0, 10 * S));
+        Text(fReg, szSmall, kFaint, i18n::Tr("重开方式", "Restart mode", "再開方法"));
+        ImGui::Dummy(ImVec2(0, 2 * S));
+        const int mode = c.acceptOnly ? 2 : (c.reset ? 1 : 0);
+        if (RadioRow("##m0", i18n::Tr("直接重开", "Restart directly", "直接再開"), nullptr, mode == 0)) { c.reset = false; c.acceptOnly = false; m.reqSave = true; }
+        if (mode == 0) FocusDefault();
+        if (RadioRow("##m1", i18n::Tr("重置后回据点再接", "Reset, go to base, accept again", "リセットして拠点で再受注"), nullptr, mode == 1)) { c.reset = true; c.acceptOnly = false; m.reqSave = true; }
+        if (mode == 1) FocusDefault();
+        if (RadioRow("##m2", i18n::Tr("只接任务，不出发", "Accept only, do not depart", "受注のみ、出発しない"), nullptr, mode == 2)) { c.reset = false; c.acceptOnly = true; m.reqSave = true; }
+        if (mode == 2) FocusDefault();
+        ImGui::Dummy(ImVec2(0, 6 * S));
 
-    if (ToggleRow("##wy", i18n::Tr("翼龙起始", "Start with the wingdrake", "翼竜で開始"),
-                  i18n::Tr("普通地图坐翼龙开局，关闭即为在营地开局",
-                           "start on the wingdrake; off = camp",
-                           "通常マップは翼竜で開始。オフなら拠点から開始"),
-                  &c.wyvern)) m.reqSave = true;
-    if (ToggleRow("##bo", i18n::Tr("缩短转场黑屏", "Shorten transition fades", "遷移の暗転を短縮"),
-                  i18n::Tr("下次开游戏生效", "takes effect on the next launch", "次回起動時に反映"),
-                  &c.quickBlackout)) m.reqSave = true;
-    ImGui::Dummy(ImVec2(0, 10 * S));
-
-    if (ToggleRow("##palico_enabled", i18n::Tr("随从猫功能", "Palico features", "オトモ機能"),
-                  i18n::Tr("默认关闭；开启后可在套装中设置随从猫", "Off by default; enable in loadouts", "初期はオフ。オンでセットのオトモ設定を表示"),
-                  &c.palicoEnabled)) m.reqSave = true;
-    ImGui::Dummy(ImVec2(0, 10 * S));
-
-    Text(fReg, szSmall, kFaint, i18n::Tr("面板", "Panel", "パネル"));
-    ImGui::Dummy(ImVec2(0, 2 * S));
-    {
-        const float w = ImGui::GetContentRegionAvail().x;
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddText(fReg, szBody, ImVec2(p.x + 14 * S, p.y + 10 * S), kMuted,
-                                            i18n::Tr("不透明度", "Opacity", "不透明度"));
-        ImGui::SetCursorScreenPos(ImVec2(p.x + w * 0.42f, p.y + 4 * S));
-        ImGui::SetNextItemWidth(w * 0.58f - 6 * S);
-        ImGui::PushFont(fReg, szBody);
-        if (ImGui::SliderInt("##op", &c.panelOpacity, 30, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput))
+        if (ToggleRow("##wy", i18n::Tr("翼龙起始", "Start with the wingdrake", "翼竜で開始"),
+                      i18n::Tr("普通地图坐翼龙开局，关闭即为在营地开局",
+                               "start on the wingdrake; off = camp",
+                               "通常マップは翼竜で開始。オフなら拠点から開始"),
+                      &c.wyvern)) m.reqSave = true;
+        if (ToggleRow("##bo", i18n::Tr("缩短转场黑屏", "Shorten transition fades", "遷移の暗転を短縮"),
+                      i18n::Tr("下次开游戏生效", "takes effect on the next launch", "次回起動時に反映"),
+                      &c.quickBlackout)) m.reqSave = true;
+        if (ToggleRow("##palico_enabled", i18n::Tr("随从猫功能", "Palico features", "オトモ機能"),
+                      i18n::Tr("默认关闭；开启后可在套装中设置随从猫", "Off by default; enable in loadouts", "初期はオフ。オンでセットのオトモ設定を表示"),
+                      &c.palicoEnabled)) m.reqSave = true;
+        if (ToggleRow("##itemauto", i18n::Tr("进任务自动套用道具", "Auto-apply items on quest entry", "クエスト開始時にアイテムを自動適用"),
+                      i18n::Tr("同时跳过“是否切换快捷栏”的确认；立即生效",
+                               "Also skips the shortcut-bar prompt; immediate",
+                               "ショートカット確認も省略・即時反映"),
+                      &c.itemAutoApply))
             m.reqSave = true;
-        if (HintTarget() || ImGui::IsItemActive()) g_hintSlider = true;
-        ImGui::PopFont();
-        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 46 * S));
-        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::Dummy(ImVec2(0, 6 * S));
+
+        // 装载态 / 卸载态：卸载态暂停 IN-Q 重开/套装/猫饭逻辑，只保留面板。
+        // 启动时打入的兼容修复/转场常量补丁不动态回写，避免覆盖后装模组。
+        Text(fReg, szSmall, kFaint, i18n::Tr("插件状态", "Plugin state", "プラグインの状態"));
+        ImGui::Dummy(ImVec2(0, 2 * S));
+        if (RadioRow("##st0", i18n::Tr("装载态", "Loaded", "使用中"),
+                     i18n::Tr("功能正常生效", "everything on", "機能あり"), c.enabled)) {
+            if (!c.enabled) { c.enabled = true; m.reqSave = true; }
+        }
+        if (RadioRow("##st1", i18n::Tr("卸载态", "Unloaded", "停止中"),
+                     i18n::Tr("暂停重开/套装/猫饭，只保留面板", "pause features, keep panel", "再開・セット・食事を停止、パネルのみ"), !c.enabled)) {
+            if (c.enabled) { c.enabled = false; m.reqSave = true; }
+        }
+        if (g_focusState) { g_focusState = false; FocusItem(); ImGui::SetScrollHereY(1.0f); }
+        return;
     }
-    ImGui::Dummy(ImVec2(0, 10 * S));
 
-    Text(fReg, szSmall, kFaint, i18n::Tr("快捷键", "Hotkeys", "ホットキー"));
-    ImGui::Dummy(ImVec2(0, 2 * S));
-    HotkeyHeader();
-    HotkeyRow("##hk1", i18n::Tr("重开", "Restart", "再開"), c.hkRestart, m);
-    HotkeyRow("##hk3", i18n::Tr("打开面板", "Open panel", "パネルを開く"), c.hkPanel, m, true, true);
-    HotkeyRow("##hk4", i18n::Tr("只重置任务", "Reset only", "リセットのみ"), c.hkResetOnly, m);
-    if (ToggleRow("##itemauto", i18n::Tr("进任务自动套用道具", "Auto-apply items on quest entry", "クエスト開始時にアイテムを自動適用"),
-                  i18n::Tr("同时跳过“是否切换快捷栏”的确认；开关立即生效，从下一次套用开始",
-                           "Also skips the shortcut-bar prompt; takes effect immediately for the next apply",
-                           "ショートカットバーの確認も省略。次回の適用からすぐ反映"),
-                  &c.itemAutoApply))
-        m.reqSave = true;
-    if (ToggleRow("##refillon", i18n::Tr("允许补满道具快捷键", "Allow the refill hotkey", "補充ホットキーを有効化"),
-                  i18n::Tr("默认关闭，防止救援时误触；关闭后手动补全不会执行",
-                           "Off by default; manual refill does nothing while off",
-                           "既定は無効。オフのとき手動補充は実行されません"),
-                  &c.refillHotkey))
-        m.reqSave = true;
-    HotkeyRow("##hk5", i18n::Tr("补满道具数量", "Refill items", "アイテム数量を補充"), c.hkRefill, m);
-    ImGui::Dummy(ImVec2(0, 4 * S));
-    const char* hint = !g_cap.spec
-        ? i18n::Tr("选中一格按 A 或点一下，再按想用的键",
-                   "select a cell, then press the keys",
-                   "セルを選んで（A かクリック）使うキーを押す")
-        : g_cap.pad
-              ? i18n::Tr("按住想用的手柄键（至少两个），全部松开就记住 · Esc 清除此格",
-                         "hold 2+ buttons, release to save · Esc clears cell",
-                         "使うボタンを押し続け（2 つ以上）、全部離すと記録 · Esc でこのセルを解除")
-              : i18n::Tr("按下想用的键，全部松开就记住 · Esc 清除此格",
-                         "press keys, release to save · Esc clears cell",
-                         "使うキーを押し、全部離すと記録 · Esc でこのセルを解除");
-    Text(fReg, szSmall, g_capWhy.empty() ? kFaint : kWarn, g_capWhy.empty() ? hint : g_capWhy.c_str(), true);
-    Text(fReg, szSmall, kFaint, i18n::Tr("不设：选中快捷键格后按 Esc；手柄那格也可单按 X",
-                                         "to clear: focus a cell and press Esc (X clears pad)",
-                                         "未設定にする：セルを選んで Esc（パッドのセルは X でも解除）"),
-         true);
-    ImGui::Dummy(ImVec2(0, 14 * S));
+    if (g_settingsTab == 1) {
+        // ---- Section 1: 界面与按键 ----
+        Text(fReg, szSmall, kFaint, i18n::Tr("面板", "Panel", "パネル"));
+        ImGui::Dummy(ImVec2(0, 2 * S));
+        {
+            const float w = ImGui::GetContentRegionAvail().x;
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::GetWindowDrawList()->AddText(fReg, szBody, ImVec2(p.x + 14 * S, p.y + 10 * S), kMuted,
+                                                i18n::Tr("不透明度", "Opacity", "不透明度"));
+            ImGui::SetCursorScreenPos(ImVec2(p.x + w * 0.42f, p.y + 4 * S));
+            ImGui::SetNextItemWidth(w * 0.58f - 6 * S);
+            ImGui::PushFont(fReg, szBody);
+            if (ImGui::SliderInt("##op", &c.panelOpacity, 30, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput))
+                m.reqSave = true;
+            FocusDefault();
+            if (HintTarget() || ImGui::IsItemActive()) g_hintSlider = true;
+            ImGui::PopFont();
+            ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 46 * S));
+            ImGui::Dummy(ImVec2(0, 0));
+        }
+        ImGui::Dummy(ImVec2(0, 10 * S));
 
+        Text(fReg, szSmall, kFaint, i18n::Tr("快捷键", "Hotkeys", "ホットキー"));
+        ImGui::Dummy(ImVec2(0, 2 * S));
+        HotkeyHeader();
+        HotkeyRow("##hk1", i18n::Tr("重开", "Restart", "再開"), c.hkRestart, m);
+        HotkeyRow("##hk3", i18n::Tr("打开面板", "Open panel", "パネルを開く"), c.hkPanel, m, true, true);
+        HotkeyRow("##hk4", i18n::Tr("只重置任务", "Reset only", "リセットのみ"), c.hkResetOnly, m);
+        if (ToggleRow("##refillon", i18n::Tr("允许补满道具快捷键", "Allow the refill hotkey", "補充ホットキーを有効化"),
+                      i18n::Tr("默认关闭，防止救援时误触；关闭后手动补全不会执行",
+                               "Off by default; manual refill does nothing while off",
+                               "既定は無効。オフのとき手動補充は実行されません"),
+                      &c.refillHotkey))
+            m.reqSave = true;
+        HotkeyRow("##hk5", i18n::Tr("补满道具数量", "Refill items", "アイテム数量を補充"), c.hkRefill, m);
+        ImGui::Dummy(ImVec2(0, 4 * S));
+        const char* hint = !g_cap.spec
+            ? i18n::Tr("选中一格按 A 或点一下，再按想用的键",
+                       "select a cell, then press the keys",
+                       "セルを選んで（A かクリック）使うキーを押す")
+            : g_cap.pad
+                  ? i18n::Tr("按住想用的手柄键（至少两个），全部松开就记住 · Esc 清除此格",
+                             "hold 2+ buttons, release to save · Esc clears cell",
+                             "使うボタンを押し続け（2 つ以上）、全部離すと記録 · Esc でこのセルを解除")
+                  : i18n::Tr("按下想用的键，全部松开就记住 · Esc 清除此格",
+                             "press keys, release to save · Esc clears cell",
+                             "使うキーを押し、全部離すと記録 · Esc でこのセルを解除");
+        Text(fReg, szSmall, g_capWhy.empty() ? kFaint : kWarn, g_capWhy.empty() ? hint : g_capWhy.c_str(), true);
+        Text(fReg, szSmall, kFaint, i18n::Tr("不设：选中快捷键格后按 Esc；手柄那格也可单按 X",
+                                             "to clear: focus a cell and press Esc (X clears pad)",
+                                             "未設定にする：セルを選んで Esc（パッドのセルは X でも解除）"),
+             true);
+        return;
+    }
+
+    // ---- Section 2: 数据与更新 ----
     Text(fReg, szSmall, kFaint, i18n::Tr("存档位", "Save slot", "セーブスロット"));
     ImGui::Dummy(ImVec2(0, 2 * S));
     {
@@ -2807,7 +2868,7 @@ void PageSettings(Model& m)
             const std::string id = "##slot" + std::to_string(slots[i]);
             const std::string label = std::to_string(slots[i]);
             const bool on = m.slot == slots[i];
-            PillButton(id.c_str(), label.c_str(), bw, 44 * S, on ? kPrimary : kSecondary);
+            PillButton(id.c_str(), label.c_str(), bw, 38 * S, on ? kPrimary : kSecondary);
         }
         ImGui::EndDisabled();
     }
@@ -2817,43 +2878,130 @@ void PageSettings(Model& m)
                   "auto-linked after character load; per-slot data",
                   "キャラクター読込後に自動切替。セットはスロットごとに保存されます"),
          true);
-    ImGui::Dummy(ImVec2(0, 14 * S));
+    ImGui::Dummy(ImVec2(0, 8 * S));
 
     Text(fReg, szSmall, kFaint, i18n::Tr("设置备份", "Settings backup", "設定バックアップ"));
     ImGui::Dummy(ImVec2(0, 2 * S));
     const float transferGap = 10 * S;
     const float transferW = (ImGui::GetContentRegionAvail().x - transferGap) * 0.5f;
-    if (PillButton("##exportsettings", i18n::Tr("导出备份", "Export backup", "バックアップ出力"), transferW, 44 * S, kSecondary))
+    if (PillButton("##exportsettings", i18n::Tr("导出备份", "Export backup", "バックアップ出力"), transferW, 38 * S, kSecondary))
         m.reqExportSettings = true;
+    FocusDefault();
     g_settingsExportMin = ImGui::GetItemRectMin();
     g_settingsExportMax = ImGui::GetItemRectMax();
     if (g_debugTransferFocus == 1) { g_debugTransferFocus = 0; FocusItem(); ImGui::SetScrollHereY(); }
     ImGui::SameLine(0, transferGap);
-    if (PillButton("##importsettings", i18n::Tr("导入备份", "Import backup", "バックアップ取込"), transferW, 44 * S, kSecondary))
+    if (PillButton("##importsettings", i18n::Tr("导入备份", "Import backup", "バックアップ取込"), transferW, 38 * S, kSecondary))
         OpenPick(true, m.backupsDir);
     if (g_debugTransferFocus == 2) { g_debugTransferFocus = 0; FocusItem(); ImGui::SetScrollHereY(); }
-    ImGui::Dummy(ImVec2(0, 14 * S));
+    ImGui::Dummy(ImVec2(0, 6 * S));
 
     Text(fReg, szSmall, kFaint,
          i18n::Tr("从原版 IN-Q 导入", "Import from the original IN-Q", "旧 IN-Q から取り込む"));
     ImGui::Dummy(ImVec2(0, 2 * S));
     if (PillButton("##impinq", i18n::Tr("选择 config.txt…", "Choose config.txt…", "config.txt を選ぶ…"),
-                   ImGui::GetContentRegionAvail().x, 44 * S, kSecondary))
+                   ImGui::GetContentRegionAvail().x, 38 * S, kSecondary))
         OpenPick();
-    ImGui::Dummy(ImVec2(0, 2 * S));
-    Text(fReg, szSmall, kFaint,
-         i18n::Tr("挑原版 IN-Q 文件夹里的 config.txt，里面的全套会整套搬过来",
-                  "pick the config.txt in the old IN-Q folder to copy its loadouts",
-                  "旧 IN-Q フォルダの config.txt を選ぶと、セットをまとめて取り込みます"),
-         true);
-    ImGui::Dummy(ImVec2(0, 14 * S));
+    ImGui::Dummy(ImVec2(0, 4 * S));
 
     ClearAllButton(m);
 
-    ImGui::Dummy(ImVec2(0, 14 * S));
+    ImGui::Dummy(ImVec2(0, 6 * S));
 
-    Text(fReg, szSmall, kFaint, ("Better-IN-Q " + m.version).c_str());
-    Text(fReg, szSmall, kFaint, i18n::Tr("原作者 年糕狗三世", "Original author: 年糕狗三世", "原作者：年糕狗三世"), true);
+    Text(fReg, szSmall, kFaint, i18n::Tr("检查更新（只打开网页，不自动下载）",
+                                         "Check for updates (opens browser, never auto-downloads)",
+                                         "更新の確認（ページを開くのみで自動ダウンロードなし）"));
+    ImGui::Dummy(ImVec2(0, 2 * S));
+    {
+        static const char* const kChNames[3] = {"Release", "Pre-release", "Nightly"};
+        static const char* const kChCodes[3] = {"release", "prerelease", "nightly"};
+        const float cw = (ImGui::GetContentRegionAvail().x - 2 * 8 * S) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            if (i) ImGui::SameLine(0, 8 * S);
+            const bool on = (c.updateChannel == kChCodes[i]) ||
+                            (i == 0 && c.updateChannel != "prerelease" && c.updateChannel != "nightly");
+            if (PillButton(i ? (std::string("##uch") + std::to_string(i)).c_str() : "##uch0", kChNames[i], cw, 34 * S,
+                           on ? kPrimary : kSecondary)) {
+                if (c.updateChannel != kChCodes[i]) {
+                    c.updateChannel = kChCodes[i];
+                    m.reqSave = true;
+                    // Clear stale result from the previous channel so the UI resets to one button.
+                    m.reqResetUpdate = true;
+                    m.updateState = 0;
+                    m.updateLatest.clear();
+                    m.updateUrl.clear();
+                    m.updateError.clear();
+                    m.updateUnknownCommit = false;
+                }
+            }
+        }
+    }
+    ImGui::Dummy(ImVec2(0, 2 * S));
+    if (ToggleRow("##updonstart", i18n::Tr("启动时检查更新", "Check on startup", "起動時に更新を確認"),
+                  i18n::Tr("仅查版本号并在发现新版时提示，默认关闭",
+                           "check version once on startup; off by default",
+                           "起動時に 1 回だけ確認し通知のみ（既定オフ）"),
+                  &c.checkUpdateOnStart)) m.reqSave = true;
+    ImGui::Dummy(ImVec2(0, 2 * S));
+    {
+        const bool busy = m.updateState == 1;
+        const bool hasUrl = !m.updateUrl.empty();
+        const bool avail = m.updateState == 3;
+        const float gap = 10 * S;
+        const float bw = hasUrl ? (ImGui::GetContentRegionAvail().x - gap) * 0.5f
+                                : ImGui::GetContentRegionAvail().x;
+        if (busy) ImGui::BeginDisabled();
+        if (PillButton("##checkupd",
+                       busy ? i18n::Tr("检查中…", "Checking…", "確認中…")
+                            : i18n::Tr("检查更新", "Check now", "今すぐ確認"),
+                       bw, 40 * S, kSecondary)) {
+            m.reqCheckUpdate = true;
+        }
+        if (busy) ImGui::EndDisabled();
+        if (hasUrl) {
+            ImGui::SameLine(0, gap);
+            if (PillButton("##openupd",
+                           avail ? i18n::Tr("打开新版页面", "Open new release", "新版ページを開く")
+                                 : i18n::Tr("打开发布页", "Open release page", "リリースを開く"),
+                           bw, 40 * S, avail ? kPrimary : kSecondary)) {
+                m.reqOpenUpdateUrl = true;
+            }
+        }
+        std::string msg;
+        if (m.updateState == 1) {
+            msg = i18n::Tr("正在查询 GitHub Releases…", "Querying GitHub Releases…", "GitHub Releases を確認中…");
+        } else if (m.updateState == 2) {
+            if (m.updateUnknownCommit && !m.updateLatest.empty())
+                msg = i18n::Fmt(i18n::Tr("当前为本地构建（无 commit 信息）；远端最新：%s",
+                                         "Local build (no commit SHA); latest remote: %s",
+                                         "ローカルビルド（commit 不明）。最新：%s"),
+                                m.updateLatest.c_str());
+            else if (!m.updateLatest.empty())
+                msg = i18n::Fmt(i18n::Tr("已是最新（对应通道最新：%s）",
+                                         "Up to date (channel latest: %s)",
+                                         "最新です（チャンネル最新：%s）"),
+                                m.updateLatest.c_str());
+            else
+                msg = i18n::Tr("已是最新版本", "Up to date", "最新です");
+        } else if (m.updateState == 3) {
+            msg = i18n::Fmt(i18n::Tr("发现新版本：%s（点击右侧按钮打开网页下载）",
+                                     "Update available: %s (click button to open browser)",
+                                     "新バージョンあり：%s（右のボタンからページを開きます）"),
+                            m.updateLatest.c_str());
+        } else if (m.updateState == 4) {
+            msg = i18n::Fmt(i18n::Tr("检查失败：%s", "Check failed: %s", "確認失敗：%s"),
+                            m.updateError.empty() ? "network error" : m.updateError.c_str());
+        }
+        if (!msg.empty()) {
+            ImGui::Dummy(ImVec2(0, 2 * S));
+            Text(fReg, szSmall, avail ? kGold : (m.updateState == 4 ? kWarn : kFaint), msg.c_str(), true);
+        }
+    }
+
+    ImGui::Dummy(ImVec2(0, 8 * S));
+
+    Text(fReg, szSmall, kFaint, ("Better-IN-Q " + m.version + "  ·  " +
+         i18n::Tr("原作者 年糕狗三世", "Original author: 年糕狗三世", "原作者：年糕狗三世")).c_str(), true);
 }
 
 std::string OperationHints(const Model& m)
@@ -3385,73 +3533,86 @@ void LetterNavigation(ImGuiContext* ctx, ImGuiContextHook*)
 bool Sidebar(float x, float y, float w, float h)
 {
     // id 用固定的短串，别用会翻译的文字：切语言时 ImGui 的焦点记忆不该跟着变
-    struct It { Page p; Icon ic; const char* id; const char* zh; const char* en; const char* ja; };
-    static const It items[] = {{kHome, kIcFlag, "q", "任务", "Quests", "クエスト"},
-                               {kSets, kIcShield, "s", "套装", "Loadouts", "装備セット"},
-                               {kFood, kIcBowl, "f", "猫饭", "Meals", "猫飯"},
-                               {kSettings, kIcGear, "g", "设置", "Settings", "設定"}};
+    struct It { Page p; int tab; Icon ic; const char* id; const char* zh; const char* en; const char* ja; };
+    static const It items[] = {
+        {kHome,     0, kIcFlag,    "q", "任务", "Quests",   "クエスト"},
+        {kSets,     0, kIcShield,  "s", "套装", "Loadouts", "装備セット"},
+        {kFood,     0, kIcBowl,    "f", "猫饭", "Meals",    "猫飯"},
+        {kSettings, 0, kIcGear,    "g", "常规", "General",  "一般"},
+        {kSettings, 1, kIcSliders, "k", "按键", "Controls", "操作"},
+        {kSettings, 2, kIcDb,      "d", "数据", "Data",     "データ"},
+    };
+    constexpr int kCount = 6;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 o = ImGui::GetWindowPos();
     dl->AddLine(ImVec2(o.x + x + w, o.y + y + 14 * S), ImVec2(o.x + x + w, o.y + y + h - 14 * S),
                 IM_COL32(201, 164, 92, 40), 1.0f);
     // 十字键：内容里往左就进侧栏（落在当前页那一格），在侧栏里上下移直接切页，往右或按 A 回到内容
     const Page cur = MainOf(g_page);
-    ImGuiID ids[4] = {};
+    ImGuiID ids[kCount] = {};
     int focused = -1, pressed = -1, curIdx = 0;
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kCount; ++k) {
         ImGui::PushID(items[k].id);
         ids[k] = ImGui::GetID("##side");
         ImGui::PopID();
-        if (items[k].p == cur) curIdx = k;
+        if (items[k].p == cur && (cur != kSettings || items[k].tab == g_settingsTab)) curIdx = k;
     }
     g_sideCurId = ids[curIdx];
-    // 焦点不在侧栏时，侧栏不参与十字键导航：不然 ImGui 会按几何位置挑离得最近的一格
-    //（从「重开」往左会先落到「猫饭」）。从内容区进侧栏由 Draw 接手，直接落到当前页那一格。
-    const bool inSide = std::find(ids, ids + 4, GImGui->NavId) != ids + 4;
+    // 焦点不在侧栏时，侧栏不参与十字键导航：不然 ImGui 会按几何位置挑离得最近的一格。
+    const bool inSide = std::find(ids, ids + kCount, GImGui->NavId) != ids + kCount;
     if (!inSide) ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-    float iy = y + 18 * S;
-    for (int k = 0; k < 4; ++k) {
+    float iy = y + 16 * S;
+    for (int k = 0; k < kCount; ++k) {
+        if (k == 3) {
+            dl->AddLine(ImVec2(o.x + x + 16 * S, o.y + iy + 4 * S),
+                        ImVec2(o.x + x + w - 16 * S, o.y + iy + 4 * S),
+                        IM_COL32(201, 164, 92, 36), 1.0f);
+            iy += 12 * S;
+        }
         const It& it = items[k];
-        const float bw = 60 * S, bh = 62 * S;
+        const float bw = 60 * S, bh = 52 * S;
         ImGui::SetCursorPos(ImVec2(x + (w - bw) * 0.5f, iy));
         ImGui::PushID(it.id);
         BeginCustom();
         if (ImGui::InvisibleButton("##side", ImVec2(bw, bh), ImGuiButtonFlags_EnableNav)) pressed = k;
         EndCustom();
-    HintItem();
+        HintItem();
         if (ImGui::IsItemFocused()) focused = k;
         ImGui::PopID();
         const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-        const bool on = cur == it.p;
-        if (on) dl->AddRectFilled(a, b, IM_COL32(226, 194, 122, 40), 14 * S);
-        else if (ImGui::IsItemHovered()) dl->AddRectFilled(a, b, IM_COL32(237, 230, 214, 14), 14 * S);
-        if (focused == k && NavVisible()) dl->AddRect(a - ImVec2(3, 3) * S, b + ImVec2(3, 3) * S, kGold, 16 * S, 0, 2.0f * S);
+        const bool on = (curIdx == k);
+        if (on) dl->AddRectFilled(a, b, IM_COL32(226, 194, 122, 40), 12 * S);
+        else if (ImGui::IsItemHovered()) dl->AddRectFilled(a, b, IM_COL32(237, 230, 214, 14), 12 * S);
+        if (focused == k && NavVisible()) dl->AddRect(a - ImVec2(3, 3) * S, b + ImVec2(3, 3) * S, kGold, 14 * S, 0, 2.0f * S);
         const ImU32 col = on ? kGold : kMuted;
-        DrawIcon(dl, it.ic, ImVec2((a.x + b.x) * 0.5f, a.y + 22 * S), 10 * S, col);
-        CenterText(dl, fReg, szSmall, ImVec2((a.x + b.x) * 0.5f, a.y + 46 * S), col, i18n::Tr(it.zh, it.en, it.ja));
-        iy += bh + 6 * S;
+        DrawIcon(dl, it.ic, ImVec2((a.x + b.x) * 0.5f, a.y + 18 * S), 9 * S, col);
+        CenterText(dl, fReg, szSmall, ImVec2((a.x + b.x) * 0.5f, a.y + 39 * S), col, i18n::Tr(it.zh, it.en, it.ja));
+        iy += bh + 4 * S;
     }
     if (!inSide) ImGui::PopItemFlag();
     g_sideFocusIdx = focused;
     const bool rightKey = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false) || ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) || g_letterMove[ImGuiDir_Right];
     if (pressed >= 0) {
+        if (items[pressed].p == kSettings) g_settingsTab = items[pressed].tab;
         Go(items[pressed].p);              // 鼠标点 / 按 A：切过去，焦点进内容的默认项
         g_sideFocusedLast = false;
     } else if (focused >= 0 && rightKey) {
         if (g_listFocusId) g_focusId = g_listFocusId;   // 回到离开时那一行，别从默认项重来
         g_focus = 2;                       // 往右：回到这一页的默认项（不让 ImGui 按几何位置乱挑）
         g_sideFocusedLast = false;
-    } else if (focused >= 0) {
+    } else if (focused >= 0 && g_focus != 2) {
         if (!g_sideFocusedLast && focused != curIdx) {
             // 刚从内容移进来：落点是离原焦点最近的那格，不一定是当前页 —— 挪回当前页那格
             ImGui::SetFocusID(ids[curIdx], ImGui::GetCurrentWindow());
+            g_sideFocusIdx = curIdx;
         } else if (focused != curIdx) {
+            if (items[focused].p == kSettings) g_settingsTab = items[focused].tab;
             g_page = items[focused].p;     // 在侧栏里上下移：直接切页，焦点留在侧栏
             g_focus = 0;
         }
         g_sideFocusedLast = true;
     } else {
-        if (g_sideFocusedLast) g_focus = 2;   // 从侧栏往右回到内容：落到这一页的默认项
+        if (g_sideFocusedLast && g_focus != 2) g_focus = 2;   // 从侧栏往右回到内容：落到这一页的默认项
         g_sideFocusedLast = false;
     }
     return focused >= 0;
@@ -3579,6 +3740,7 @@ void DebugGo(int page, int editIndex)
     g_editFood = editIndex;
     g_questTarget = -1;
     g_questFrom = kHome;
+    if (map[page] == kSettings) g_settingsTab = 0;
     Go(map[page]);
 }
 
@@ -3609,6 +3771,7 @@ void DebugStartCapture(Model& m, int row, bool pad)
     std::string* const specs[] = {&m.cfg->hkRestart, &m.cfg->hkPanel, &m.cfg->hkResetOnly, &m.cfg->hkRefill};
     if (row < 0 || row > 3) return;
     g_page = kSettings;
+    g_settingsTab = 1;
     EndCapture();
     g_cap.spec = specs[row];
     g_cap.pad = pad;
@@ -3616,13 +3779,14 @@ void DebugStartCapture(Model& m, int row, bool pad)
 }
 
 std::string DebugCaptureWhy() { return g_capWhy; }
-void DebugFocusHotkey(bool pad) { g_debugFocusHotkey = pad ? 0 : 1; }
+void DebugFocusHotkey(bool pad) { g_settingsTab = 1; g_debugFocusHotkey = pad ? 0 : 1; }
 
 void DebugFocusSearch() { g_debugFocusSearch = true; }
 std::string DebugSearch() { return g_search; }
 void DebugSetSearch(const char* text) { std::snprintf(g_search, sizeof(g_search), "%s", text); }
-void DebugFocusClearAll() { g_focusClearAll = true; }
-void DebugFocusState() { g_focusState = true; }
+void DebugFocusClearAll() { g_settingsTab = 2; g_focusClearAll = true; }
+void DebugFocusState() { g_settingsTab = 0; g_focusState = true; }
+void DebugSetSettingsTab(int tab) { if (tab >= 0 && tab <= 2) g_settingsTab = tab; }
 void DebugRadioInfo(unsigned long long& id, int& focused, unsigned long long& nav) { id = g_dbgRadioId; focused = g_dbgRadioFocused; nav = g_dbgNavId; }
 void DebugIds(unsigned long long& back, unsigned long long& r0, unsigned long long& r1) { back = g_dbgBackId; r0 = g_dbgRadio0Id; r1 = g_dbgRadioId; }
 const char* DebugNavWindowName() { return GImGui->NavWindow ? GImGui->NavWindow->Name : ""; }
@@ -3646,7 +3810,7 @@ ImVec2 DebugSettingsExportCenter() {
     return ImVec2((g_settingsExportMin.x + g_settingsExportMax.x) * 0.5f,
                   (g_settingsExportMin.y + g_settingsExportMax.y) * 0.5f);
 }
-void DebugFocusSettingsTransfer(bool importing) { g_debugTransferFocus = importing ? 2 : 1; }
+void DebugFocusSettingsTransfer(bool importing) { g_settingsTab = 2; g_debugTransferFocus = importing ? 2 : 1; }
 void DebugFocusPickEntry(const wchar_t* name) { g_debugPickFocus = name ? name : L""; }
 std::vector<std::wstring> DebugPickEntries() {
     std::vector<std::wstring> names;
@@ -3706,6 +3870,7 @@ void OnOpen(Model& m)
     g_settingsPending.clear();
     g_settingsConfirmOpen = false;
     g_debugTransferFocus = 0;
+    g_settingsTab = 0;
     g_editSet = -1;
     g_editFood = 0;
     g_questTarget = -1;
@@ -3740,7 +3905,7 @@ void Draw(Model& m, float screenW, float screenH)
     // 内容区高度按这一页上一帧量出来的实际内容收紧（主页就很矮），长的页面封顶后滚动；
     // 换任务是长列表，直接用满
     const float maxHc = std::fmax(120 * S, std::fmin(560 * S, screenH - 80 * S - (pad - inPad.y) - footerPad - statusH - hintH));
-    const float minHc = std::fmin(300 * S, maxHc);
+    const float minHc = std::fmin(372 * S, maxHc);
     const bool measured = g_page != kQuests && g_contentH[g_page] > 0;
     const float hc = measured ? std::fmin(maxHc, std::fmax(minHc, g_contentH[g_page])) : maxHc;
     // 换页时面板外框的高度平滑过渡（约 0.2 秒），以屏幕中线为轴上下一起收放。

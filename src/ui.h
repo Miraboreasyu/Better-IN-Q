@@ -48,6 +48,16 @@ struct Model {
     std::wstring settingsPath;           // Confirmed backup source; main consumes and clears.
     std::wstring backupsDir;             // Main initializes to plugin directory + Backups.
 
+    // 只读更新提示（仅通知 + 按钮打开浏览器，不下载或替换 DLL）
+    bool reqCheckUpdate = false;
+    bool reqOpenUpdateUrl = false;
+    bool reqResetUpdate = false;
+    int updateState = 0;                  // 0 Idle / 1 Checking / 2 UpToDate / 3 UpdateAvailable / 4 Failed
+    std::string updateLatest;
+    std::string updateUrl;
+    std::string updateError;
+    bool updateUnknownCommit = false;
+
     // 设置快捷键：主循环每轮填现在按着的键，面板录完写回配置
     unsigned padHeld = 0;                 // 手柄（XINPUT_GAMEPAD_* 位 + kPadLT/kPadRT，见 input.h）
     std::vector<int> keysHeld;            // 键盘（只在录快捷键时填）
