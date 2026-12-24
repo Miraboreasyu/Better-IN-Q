@@ -82,6 +82,24 @@ int main()
     CHECK(Evaluate(badUrlJson, Channel::Release, "1.0.0", "").state == State::Failed,
           "rejects release with untrusted html_url");
 
+    // Direct endpoint mapping prevents Release/Nightly from ever falling off pagination.
+    CHECK(std::wstring(ApiPathForChannel(Channel::Release)) == L"/repos/Miraboreasyu/Better-IN-Q/releases/latest",
+          "release channel uses /releases/latest");
+    CHECK(std::wstring(ApiPathForChannel(Channel::Nightly)) == L"/repos/Miraboreasyu/Better-IN-Q/releases/tags/nightly",
+          "nightly channel uses /releases/tags/nightly");
+    CHECK(std::wstring(ApiPathForChannel(Channel::PreRelease)) == L"/repos/Miraboreasyu/Better-IN-Q/releases?per_page=15",
+          "prerelease channel uses /releases?per_page=15");
+
+    // Single-object responses from /releases/latest and /releases/tags/nightly
+    const std::string singleLatest = R"JSON({"draft":false,"name":"Better-IN-Q v1.0.1","prerelease":false,"published_at":"2026-12-24T09:15:00Z","tag_name":"v1.0.1","target_commitish":"main","html_url":"https://github.com/Miraboreasyu/Better-IN-Q/releases/tag/v1.0.1"})JSON";
+    s = Evaluate(singleLatest, Channel::Release, "1.0.0", "");
+    CHECK(s.state == State::UpdateAvailable && s.latestVersion == "v1.0.1",
+          "evaluates single-object /releases/latest payload");
+    const std::string singleNightly = R"JSON({"draft":false,"name":"Better-IN-Q Nightly (abcdef1)","prerelease":true,"published_at":"2026-12-24T09:15:00Z","tag_name":"nightly","target_commitish":"abcdef1234567890abcdef1234567890abcdef12","html_url":"https://github.com/Miraboreasyu/Better-IN-Q/releases/tag/nightly"})JSON";
+    s = Evaluate(singleNightly, Channel::Nightly, "1.0.1", "aab6851");
+    CHECK(s.state == State::UpdateAvailable && s.latestCommit == "abcdef1",
+          "evaluates single-object /releases/tags/nightly payload");
+
     // Channel parsing
     CHECK(ParseChannel("nightly") == Channel::Nightly &&
               ParseChannel("prerelease") == Channel::PreRelease &&

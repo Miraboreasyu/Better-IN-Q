@@ -15,7 +15,9 @@ namespace update_checker {
 namespace {
 
 const wchar_t* const kApiHost = L"api.github.com";
-const wchar_t* const kApiPath = L"/repos/Miraboreasyu/Better-IN-Q/releases?per_page=15";
+const wchar_t* const kApiLatestPath = L"/repos/Miraboreasyu/Better-IN-Q/releases/latest";
+const wchar_t* const kApiNightlyPath = L"/repos/Miraboreasyu/Better-IN-Q/releases/tags/nightly";
+const wchar_t* const kApiListPath = L"/repos/Miraboreasyu/Better-IN-Q/releases?per_page=15";
 const char* const kAllowedPrefix = "https://github.com/Miraboreasyu/Better-IN-Q/releases/";
 constexpr std::size_t kMaxJsonBytes = 2u << 20;
 constexpr DWORD kTimeoutMs = 5000;
@@ -158,7 +160,7 @@ void CloseActiveHandles()
     if (sess) ::WinHttpCloseHandle(sess);
 }
 
-bool FetchReleasesJson(std::string& outBody, int& outHttp, std::string& outErr)
+bool FetchReleasesJson(Channel ch, std::string& outBody, int& outHttp, std::string& outErr)
 {
     outBody.clear();
     outHttp = 0;
@@ -177,7 +179,7 @@ bool FetchReleasesJson(std::string& outBody, int& outHttp, std::string& outErr)
         outErr = "WinHttpConnect failed";
         return false;
     }
-    HINTERNET req = ::WinHttpOpenRequest(conn, L"GET", kApiPath, nullptr,
+    HINTERNET req = ::WinHttpOpenRequest(conn, L"GET", ApiPathForChannel(ch), nullptr,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                          WINHTTP_FLAG_SECURE);
     if (!req) {
@@ -257,16 +259,25 @@ const char* ChannelName(Channel ch)
     }
 }
 
+const wchar_t* ApiPathForChannel(Channel ch)
+{
+    switch (ch) {
+    case Channel::Release: return kApiLatestPath;
+    case Channel::Nightly: return kApiNightlyPath;
+    default:               return kApiListPath;
+    }
+}
+
 bool ParseReleasesJson(const std::string& json, std::vector<ReleaseInfo>& out)
 {
     out.clear();
     Json root;
     JsonReader r{json.data(), json.data() + json.size()};
-    if (!r.ParseValue(root) || root.type != 'a') return false;
+    if (!r.ParseValue(root) || (root.type != 'a' && root.type != 'o')) return false;
     r.Space();
     if (r.p != r.end) return false;
-    for (const Json& item : root.items) {
-        if (item.type != 'o') continue;
+    auto pushItem = [&](const Json& item) {
+        if (item.type != 'o') return;
         ReleaseInfo info;
         info.tag = item.Text("tag_name");
         info.name = item.Text("name");
@@ -276,7 +287,9 @@ bool ParseReleasesJson(const std::string& json, std::vector<ReleaseInfo>& out)
         info.draft = item.Bool("draft", false);
         info.prerelease = item.Bool("prerelease", false);
         if (!info.tag.empty()) out.push_back(std::move(info));
-    }
+    };
+    if (root.type == 'o') pushItem(root);
+    else for (const Json& item : root.items) pushItem(item);
     return true;
 }
 
@@ -435,7 +448,7 @@ void StartCheck(Channel ch, const std::string& currentVersion, const std::string
         std::string body, err;
         int http = 0;
         Status next;
-        if (!FetchReleasesJson(body, http, err)) {
+        if (!FetchReleasesJson(ch, body, http, err)) {
             next.state = State::Failed;
             next.channel = ch;
             next.httpCode = http;

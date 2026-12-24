@@ -97,14 +97,14 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f nightly ${{ github.sha }}
-          git push -f origin refs/tags/nightly
 
           $title = "Better-IN-Q Nightly (${{ steps.meta.outputs.short_sha }})"
           gh release view nightly *> $null
           if ($LASTEXITCODE -eq 0) {
-              # Recreate (without deleting tag) so published_at refreshes and nightly stays on top.
-              gh release delete nightly --yes
+              # Delete both release and remote tag so GitHub's release list resets its sort slot.
+              gh release delete nightly --cleanup-tag --yes
               if ($LASTEXITCODE -ne 0) { throw "Failed to delete previous nightly release" }
           }
+          git tag -f nightly ${{ github.sha }}
+          git push -f origin refs/tags/nightly
           gh release create nightly "out\Better-IN-Q-nightly.zip" --target ${{ github.sha }} --prerelease --latest=false --title "$title" --notes-file "out\nightly_notes.md"

@@ -53,6 +53,7 @@ struct Status {
 
 Channel ParseChannel(const std::string& s);
 const char* ChannelName(Channel ch);
+const wchar_t* ApiPathForChannel(Channel ch);
 
 bool ParseReleasesJson(const std::string& json, std::vector<ReleaseInfo>& out);
 bool SelectReleaseForChannel(const std::vector<ReleaseInfo>& releases, Channel ch, ReleaseInfo& out);
