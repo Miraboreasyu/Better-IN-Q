@@ -8,6 +8,7 @@
 // ============================================================================
 #include "inq.h"
 
+#include "earfix.h"
 #include "game.h"
 #include "gamedata.h"
 #include "hook.h"
@@ -1882,6 +1883,23 @@ void CheckStuckPostExitDiag(const Config& cfg, std::uint64_t now)
 }
 } // namespace
 
+// Recover `sMhWwiseManager+0x990` if a restart cuts off a kill-cam or Alatreon
+// failure cutscene before it re-enables player-relative attenuation.
+void EarTick(bool loading, std::uint64_t now)
+{
+    static earfix::Keeper s_ear;
+    static int s_known = -1;
+    if (s_known < 0) {
+        s_known = earfix::Known() ? 1 : 0;
+        Log(s_known ? "earfix: enabled (sMhWwiseManager+0x990 guard)"
+                    : "earfix: signature mismatch, disabled");
+    }
+    if (!s_known) return;
+    const int r = s_ear.Step(loading, now);
+    if (r & earfix::Keeper::kRestored) Log("earfix: restored flag=1 on loading begin");
+    else if (r & earfix::Keeper::kTimeout) Log("earfix: restored flag=1 after >30s stuck off");
+    else if (r & earfix::Keeper::kChanged) Log("earfix: flag=%d", s_ear.last);
+}
 
 // ---------------------------------------------------------------------------
 //  每 100ms（CT 的 Lua 定时器）
@@ -1919,6 +1937,8 @@ void Tick(const Config& cfg)
     const auto q = P(pQuest);
     const int stage = q && Readable(q + 0x38, 4) ? int(Rd<std::uint32_t>(q + 0x38)) : 0;
     const bool idle = pload && Readable(pload + 0x1D04, 4) && Rd<std::uint32_t>(pload + 0x1D04) == 0;
+    const bool loading = pload && Readable(pload + 0x1D04, 4) && Rd<std::uint32_t>(pload + 0x1D04) != 0;
+    EarTick(loading, tickNow);
     // Publish a slot-bound selection, but never submit on arrival. The actual
     // call runs on the game's GUI thread immediately before normal departure.
     const LoadoutSet* departureSet = cfg.FindSetById(cfg.activeSet);

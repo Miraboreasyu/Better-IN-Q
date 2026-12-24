@@ -225,6 +225,9 @@ if ($What -eq "test" -or $What -eq "all") {
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\canteen_rules_test.exe",
         "$Tests\canteen_rules_test.cpp", "$Src\canteen_rules.cpp") + @("/link"))
 
+    Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\earfix_test.exe",
+        "$Tests\earfix_test.cpp") + @("/link") + $WinLibs)
+
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\palico_rules_test.exe", "$Tests\palico_rules_test.cpp", "$Src\palico_rules.cpp") + @("/link"))
     Compile ($Common + @("/Fo$Obj\", "/Isrc", "/Fe$Out\palico_memory_test.exe", "$Tests\palico_memory_test.cpp", "$Src\palico_memory.cpp") + @("/link"))
     Compile ($Common + @("/Fo$Obj\", "/I$MH\include", "/Isrc", "/Fe$Out\palico_apply_test.exe", "$Tests\palico_apply_test.cpp", "$Src\palico_apply.cpp", "$Src\palico_memory.cpp", "$Src\palico_rules.cpp", "$Src\hook.cpp") + $MhwHookObjs + @("/link"))
@@ -235,7 +238,7 @@ if ($What -eq "test" -or $What -eq "all") {
         @("/link") + $WinLibs)
     $fail = 0
     foreach ($t in @("hook_test", "gamedata_test", "config_test", "cursor_test", "kbdfilter_test", "hdr_test", "profile_test", "inqimport_test",
-                     "dinfilter_test", "ui_nav_test", "window_chain_test", "ime_test", "runtime_state_test", "restart_watchdog_test", "inq_restart_watchdog_test", "inq_network_error_test", "inq_equip_apply_test", "panel_gamepad_gate_test", "settings_transfer_test", "chat_once_test", "canteen_rules_test", "palico_rules_test", "palico_memory_test", "palico_apply_test", "palico_loadout_call_test", "api_test")) {
+                     "dinfilter_test", "ui_nav_test", "window_chain_test", "ime_test", "runtime_state_test", "restart_watchdog_test", "inq_restart_watchdog_test", "inq_network_error_test", "inq_equip_apply_test", "panel_gamepad_gate_test", "settings_transfer_test", "chat_once_test", "canteen_rules_test", "earfix_test", "palico_rules_test", "palico_memory_test", "palico_apply_test", "palico_loadout_call_test", "api_test")) {
         Write-Host "  run $t.exe"
         & (Join-Path $Out "$t.exe")
         if ($LASTEXITCODE -ne 0) { $fail = $fail + 1 }
