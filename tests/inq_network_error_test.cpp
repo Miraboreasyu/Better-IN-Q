@@ -1,10 +1,21 @@
 // White-box test for network error collision guards and stuck-teardown recovery.
 #include "../src/inq.cpp"
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
-static int failures = 0, chats = 0, resetCalls = 0;
-void Log(const char*, ...) {}
+static int failures = 0, chats = 0, resetCalls = 0, diagLogs = 0;
+static int cancelQuestCalls = 0, spawnCalls = 0, loadStageCalls = 0;
+static std::uint32_t lastSpawnFlag = 0, lastLoadStage = 0;
+static std::uint8_t lastLoadFlag = 0;
+static char lastDiag[512] = {};
+void Log(const char* fmt, ...)
+{
+    if (fmt && std::strncmp(fmt, "diag[", 5) == 0) {
+        ++diagLogs;
+        std::snprintf(lastDiag, sizeof(lastDiag), "%s", fmt);
+    }
+}
 void Chat(const std::string&) { ++chats; }
 #define CHECK(c, label) do { if (!(c)) { std::printf("FAIL: %s\n", label); ++failures; } } while (0)
 
@@ -22,6 +33,14 @@ static bool MapGlobal(std::uintptr_t a)
 }
 
 static void __fastcall FakeResetFn(std::uintptr_t, float) { ++resetCalls; }
+static void __fastcall FakeCancelQuestFn(std::uintptr_t) { ++cancelQuestCalls; }
+static void __fastcall FakeAreaSetSpawnFn(std::uintptr_t, std::uint32_t f) { ++spawnCalls; lastSpawnFlag = f; }
+static void __fastcall FakeAreaLoadStageFn(std::uintptr_t, std::uint32_t st, std::uint8_t f)
+{
+    ++loadStageCalls;
+    lastLoadStage = st;
+    lastLoadFlag = f;
+}
 
 static std::uintptr_t At(std::vector<unsigned char>& v)
 {
@@ -33,11 +52,13 @@ int main()
     using namespace inq;
     if (!MapGlobal(game::pUiBase) || !MapGlobal(game::pMhNetwork) ||
         !MapGlobal(game::pQuest) || !MapGlobal(game::pPlayerB) ||
-        !MapGlobal(game::pPlayerA))
+        !MapGlobal(game::pPlayerA) || !MapGlobal(game::pMhArea) ||
+        !MapGlobal(game::pMhFade))
         return 2;
 
     std::vector<unsigned char> gui(0x15000), ui(0x400), load(0x1D20);
-    std::vector<unsigned char> net(0x52000), quest(0x29200);
+    std::vector<unsigned char> net(0x54000), quest(0x29400);
+    std::vector<unsigned char> area(0xD400), fade(0x100);
     std::vector<unsigned char> errWin(0x2D00), pluralWin(0x2D00);
     std::vector<unsigned char> menuWrap(0x400), menuRdi(0x3000), menuRsi(0x3000);
     std::vector<unsigned char> playerBWrap(0x200), playerB(0x1200);
@@ -54,6 +75,8 @@ int main()
     Put(At(ui) + 0x3C8, At(questCounter));
     Put(game::pMhNetwork, At(net));
     Put(game::pQuest, At(quest));
+    Put(game::pMhArea, At(area));
+    Put(game::pMhFade, At(fade));
     Put(game::pPlayerB, At(playerBWrap));
     Put(At(playerBWrap) + 0x108, At(playerB));
     Put(game::pPlayerA, At(playerAWrap));
@@ -61,6 +84,9 @@ int main()
 
     g_ready = true;
     g_resetApplyFn = &FakeResetFn;
+    g_areaSetSpawnFn = &FakeAreaSetSpawnFn;
+    g_areaLoadStageFn = &FakeAreaLoadStageFn;
+    g_questCancelAcceptedFn = &FakeCancelQuestFn;
     Config cfg;
     cfg.enabled = true;
     cfg.questId = 66845;
@@ -261,7 +287,93 @@ int main()
     Put<std::uint32_t>(At(quest) + 0x4C, 66845);
     CHECK(!CheckStuckQuestTeardown(cfg, 30000), "active quest ignored");
 
+    // 7. Read-only stuck post-ExitQuest diagnostic snapshot (st=1, qid=-1, res=0, non-hub area)
+    Put<std::uint32_t>(At(quest) + 0x38, 1);
+    Put<std::uint32_t>(At(quest) + 0x4C, 0xFFFFFFFFU);
+    Put<std::uint32_t>(At(quest) + 0x54, 0);
+    Put<std::uint32_t>(At(area) + game::kAreaCurId, 0x132); // Seliana Gathering Hub
+    const int baseDiag = diagLogs;
+    CheckStuckPostExitDiag(cfg, 40000);
+    CheckStuckPostExitDiag(cfg, 45000);
+    CHECK(diagLogs == baseDiag, "post-exit diag ignores hub stage");
+
+    Put<std::uint32_t>(At(area) + game::kAreaCurId, 0x1A1); // st417 (Castle Schrade)
+    Put<std::uint8_t>(At(gui) + game::kGuiNetErrorWindowOpen, 1);
+    CheckStuckPostExitDiag(cfg, 50000);
+    CheckStuckPostExitDiag(cfg, 51999);
+    CHECK(diagLogs == baseDiag, "post-exit diag waits 2000 ms");
+    CheckStuckPostExitDiag(cfg, 52000);
+    CHECK(diagLogs == baseDiag + 1, "post-exit diag logs once while modal open");
+    CheckStuckPostExitDiag(cfg, 55000);
+    CHECK(diagLogs == baseDiag + 1, "post-exit diag does not spam while modal open");
+    Put<std::uint8_t>(At(gui) + game::kGuiNetErrorWindowOpen, 0);
+    CheckStuckPostExitDiag(cfg, 55100);
+    CHECK(diagLogs == baseDiag + 2, "post-exit diag logs once more after modal closes");
+    CheckStuckPostExitDiag(cfg, 60000);
+    CHECK(diagLogs == baseDiag + 2, "post-exit diag does not spam after modal closes");
+    CHECK(game::Rd<std::uint32_t>(At(quest) + 0x38) == 1U &&
+          game::Rd<std::uint32_t>(At(area) + game::kAreaCurId) == 0x1A1U &&
+          game::Rd<std::uint8_t>(At(area) + game::kAreaStageLoadPending) == 0U,
+          "post-exit diag stays read-only when screen is not black");
+
+    // 8. Post-BaseLoad2 black-screen hub-return recovery (reproduces 13:50:42 live softlock)
+    cancelQuestCalls = spawnCalls = loadStageCalls = 0;
+    lastSpawnFlag = lastLoadStage = 0;
+    lastLoadFlag = 0xFF;
+    Put<std::uint32_t>(At(quest) + 0x38, 1);
+    Put<std::uint32_t>(At(quest) + 0x4C, 66845);
+    Put<std::uint32_t>(At(quest) + 0x54, 1);
+    Put<std::uint32_t>(At(quest) + 0x293D0, 0x132); // Seliana Gathering Hub
+    Put<std::uint32_t>(At(area) + game::kAreaCurId, 0x1A1); // st417
+    Put<std::uint32_t>(At(area) + game::kAreaPrevId, 0x132);
+    Put<std::uint8_t>(At(area) + game::kAreaStageLoadPending, 0);
+    Put<std::uint8_t>(At(area) + game::kAreaReturnTitle, 0);
+    Put<std::uint32_t>(At(area) + game::kAreaReturnTitleStep, 0);
+    Put<std::uint8_t>(At(fade) + game::kFadeBlackFlag, 1); // pure black
+    Put<std::uint32_t>(At(load) + 0x1D04, 0);
+    Put<std::uint8_t>(At(gui) + game::kGuiNetErrorWindowOpen, 1);
+    g.restart = 4;
+    OnQuestLoad(&qc);
+    CHECK(g.restart == 0 && cancelQuestCalls == 1 && spawnCalls == 1 && lastSpawnFlag == 1 &&
+          loadStageCalls == 1 && lastLoadStage == 0x132 && lastLoadFlag == 0,
+          "OnQuestLoad g.restart==4 neterr on non-hub map cancels quest and triggers hub load");
+
+    // Do NOT trigger spurious hub load when already in hub
+    Put<std::uint32_t>(At(area) + game::kAreaCurId, 0x132);
+    g.restart = 4;
+    OnQuestLoad(&qc);
+    CHECK(g.restart == 0 && loadStageCalls == 1,
+          "OnQuestLoad g.restart==4 neterr in hub does not reload hub");
+
+    // CheckNetworkErrorCancel at stage 3 on non-hub map queues g_pendingHubReturn for game thread
+    Put<std::uint32_t>(At(area) + game::kAreaCurId, 0x1A1);
+    Put<std::uint32_t>(At(quest) + 0x4C, 0xFFFFFFFFU);
+    Put<std::uint32_t>(At(quest) + 0x54, 0);
+    g.restart = 3;
+    CHECK(CheckNetworkErrorCancel(cfg) && g.restart == 0 && g_pendingHubReturn.load(),
+          "CheckNetworkErrorCancel at stage 3 on non-hub map queues hub return");
+    OnApplyResetAndEquip(&c);
+    CHECK(!g_pendingHubReturn.load() && cancelQuestCalls == 1 && loadStageCalls == 2 &&
+          lastLoadStage == 0x132,
+          "OnApplyResetAndEquip executes queued hub return without calling CancelQuest when qid==-1");
+
+    // CheckStuckPostExitDiag queues hub return once when stuck pure black (f50==1, load==0)
+    g_postExitDiagTiming = false;
+    g_postExitRecoveryQueued = false;
+    Put<std::uint8_t>(At(gui) + game::kGuiNetErrorWindowOpen, 0);
+    CheckStuckPostExitDiag(cfg, 70000);
+    CHECK(!g_pendingHubReturn.load(), "stuck black recovery waits 2000 ms");
+    CheckStuckPostExitDiag(cfg, 72000);
+    CHECK(g_pendingHubReturn.load(), "stuck black recovery queues hub return after 2000 ms");
+    g_pendingHubReturn.store(false);
+    CheckStuckPostExitDiag(cfg, 75000);
+    CHECK(!g_pendingHubReturn.load(), "stuck black recovery queues only once per episode");
+
+    // ClearPendingAfterDrain resets on SetEnabled(false)
+    g_pendingHubReturn.store(true);
     SetEnabled(false);
+    CHECK(!g_pendingHubReturn.load(), "SetEnabled(false) clears g_pendingHubReturn");
+
     std::printf("inq_network_error_test: %d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

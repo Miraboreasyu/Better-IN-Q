@@ -209,6 +209,84 @@ bool IsOfflineTransitionPending()
 // Tracks the exact uGUITicketWindow instance armed with BIQ's kQuestAcceptCmd
 // so a concurrent network error can disarm only our own injected accept.
 std::atomic<std::uintptr_t> g_armedAcceptObj{0};
+// Set when a direct restart (BaseLoad2 skipped loadStage(hub)) is aborted by a
+// network error or stuck in post-ExitQuest black screen on a non-hub map.
+std::atomic<bool> g_pendingHubReturn{false};
+
+using AreaSetSpawnFn = void(__fastcall*)(std::uintptr_t, std::uint32_t);
+using AreaLoadStageFn = void(__fastcall*)(std::uintptr_t, std::uint32_t, std::uint8_t);
+using QuestCancelAcceptedFn = void(__fastcall*)(std::uintptr_t);
+AreaSetSpawnFn g_areaSetSpawnFn = nullptr;
+AreaLoadStageFn g_areaLoadStageFn = nullptr;
+QuestCancelAcceptedFn g_questCancelAcceptedFn = nullptr;
+
+bool IsHubOrRoomStage(std::uint32_t id) noexcept
+{
+    return (id >= 0x12D && id <= 0x132) || (id >= 0x1F5 && id <= 0x1F7) || id == 0x1FA;
+}
+
+bool IsHubTownStage(std::uint32_t id) noexcept
+{
+    return (id >= 0x12D && id <= 0x12F) || (id >= 0x131 && id <= 0x132);
+}
+
+std::uint32_t PickReturnHubStage(std::uintptr_t q, std::uintptr_t area) noexcept
+{
+    if (q && Readable(q + 0x293D0, 4)) {
+        const std::uint32_t ret = Rd<std::uint32_t>(q + 0x293D0);
+        if (IsHubTownStage(ret)) return ret;
+    }
+    if (area && Readable(area + kAreaPrevId, 4)) {
+        const std::uint32_t prev = Rd<std::uint32_t>(area + kAreaPrevId);
+        if (IsHubTownStage(prev)) return prev;
+    }
+    return 0x12DU; // Astera
+}
+
+bool ShouldRecoverHubLoad(std::uintptr_t q, std::uintptr_t area) noexcept
+{
+    if (!q || !area || !Readable(q + 0x38, 4) || !Readable(q + 0x4C, 4) ||
+        !Readable(q + 0x54, 4) || !Readable(area + kAreaCurId, 4) ||
+        !Readable(area + kAreaStageLoadPending, 1) ||
+        !Readable(area + kAreaReturnTitle, 1) ||
+        !Readable(area + kAreaReturnTitleStep, 4))
+        return false;
+    const std::uint32_t st = Rd<std::uint32_t>(q + 0x38);
+    const std::uint32_t qid = Rd<std::uint32_t>(q + 0x4C);
+    const std::uint32_t res = Rd<std::uint32_t>(q + 0x54);
+    const std::uint32_t cur = Rd<std::uint32_t>(area + kAreaCurId);
+    const bool validQuestState = (qid == 0xFFFFFFFFU && res == 0U) ||
+                                 (qid != 0xFFFFFFFFU && res == 1U);
+    return st == 1U && validQuestState && cur != 0U && !IsHubOrRoomStage(cur) &&
+           Rd<std::uint8_t>(area + kAreaStageLoadPending) == 0U &&
+           Rd<std::uint8_t>(area + kAreaReturnTitle) == 0U &&
+           Rd<std::uint32_t>(area + kAreaReturnTitleStep) == 0U;
+}
+
+bool ResolveHubReturnFns() noexcept
+{
+    if (!g_areaSetSpawnFn) {
+        static const std::uint8_t kSig[] = {0x89, 0x91, 0xD0, 0xD2, 0x00, 0x00, 0xC3};
+        if (Readable(kFnAreaSetSpawn, sizeof(kSig)) &&
+            std::memcmp(reinterpret_cast<const void*>(kFnAreaSetSpawn), kSig, sizeof(kSig)) == 0)
+            g_areaSetSpawnFn = reinterpret_cast<AreaSetSpawnFn>(kFnAreaSetSpawn);
+    }
+    if (!g_areaLoadStageFn) {
+        static const std::uint8_t kSig[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x57, 0x48};
+        if (Readable(kFnAreaLoadStage, sizeof(kSig)) &&
+            std::memcmp(reinterpret_cast<const void*>(kFnAreaLoadStage), kSig, sizeof(kSig)) == 0)
+            g_areaLoadStageFn = reinterpret_cast<AreaLoadStageFn>(kFnAreaLoadStage);
+    }
+    if (!g_questCancelAcceptedFn) {
+        static const std::uint8_t kSig[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x83, 0xB9, 0xF0, 0x2F, 0x01, 0x00};
+        if (Readable(kFnQuestCancelAccepted, sizeof(kSig)) &&
+            std::memcmp(reinterpret_cast<const void*>(kFnQuestCancelAccepted), kSig, sizeof(kSig)) == 0)
+            g_questCancelAcceptedFn = reinterpret_cast<QuestCancelAcceptedFn>(kFnQuestCancelAccepted);
+    }
+    return g_areaSetSpawnFn && g_areaLoadStageFn;
+}
+
+bool TryRecoverHubReturnGameThread(const char* why);
 
 inline void SetMsgBit(std::uint32_t bit) noexcept
 {
@@ -221,13 +299,107 @@ inline std::uint32_t TakeMsgBits() noexcept
         ::InterlockedExchange(reinterpret_cast<volatile LONG*>(&g.message), 0));
 }
 
-void AbortForNetworkError()
+// Read-only forensic snapshot for network-error / black-screen investigations.
+// Never mutates game memory and tolerates null/unmapped singletons cleanly.
+void LogResetDiag(const char* tag)
 {
+    const std::uintptr_t gui = P(pUiBase);
+    const std::uintptr_t ui = gui ? P(gui + 0x278) : 0;
+    const std::uintptr_t load = ui ? P(ui + 0x20) : 0;
+    const std::uintptr_t q = P(pQuest);
+    const std::uintptr_t area = P(pMhArea);
+    const std::uintptr_t fade = P(pMhFade);
+    const std::uintptr_t net = P(pMhNetwork);
+
+    const std::int32_t qSt = (q && Readable(q + 0x38, 4)) ? static_cast<std::int32_t>(Rd<std::uint32_t>(q + 0x38)) : -1;
+    const std::int32_t qId = (q && Readable(q + 0x4C, 4)) ? static_cast<std::int32_t>(Rd<std::uint32_t>(q + 0x4C)) : -1;
+    const std::int32_t qRes = (q && Readable(q + 0x54, 4)) ? static_cast<std::int32_t>(Rd<std::uint32_t>(q + 0x54)) : -1;
+    const std::int32_t qResEnd = (q && Readable(q + 0x58, 4)) ? static_cast<std::int32_t>(Rd<std::uint32_t>(q + 0x58)) : -1;
+    const std::uint32_t qDest = (q && Readable(q + 0x291D4, 4)) ? Rd<std::uint32_t>(q + 0x291D4) : 0xFFFFFFFFU;
+    const unsigned ovE9 = (q && Readable(q + 0x131E9, 1)) ? Rd<std::uint8_t>(q + 0x131E9) : 0U;
+    const unsigned ovEA = (q && Readable(q + 0x131EA, 1)) ? Rd<std::uint8_t>(q + 0x131EA) : 0U;
+    const unsigned ovEB = (q && Readable(q + 0x131EB, 1)) ? Rd<std::uint8_t>(q + 0x131EB) : 0U;
+    const unsigned ovF0 = (q && Readable(q + 0x131F0, 1)) ? Rd<std::uint8_t>(q + 0x131F0) : 0U;
+
+    const std::int32_t loadVal = (load && Readable(load + 0x1D04, 4)) ? static_cast<std::int32_t>(Rd<std::uint32_t>(load + 0x1D04)) : -1;
+
+    const std::uint32_t aCur = (area && Readable(area + kAreaCurId, 4)) ? Rd<std::uint32_t>(area + kAreaCurId) : 0U;
+    const std::uint32_t aPrev = (area && Readable(area + kAreaPrevId, 4)) ? Rd<std::uint32_t>(area + kAreaPrevId) : 0U;
+    const std::uint32_t aReq = (area && Readable(area + kAreaPendingStageId, 4)) ? Rd<std::uint32_t>(area + kAreaPendingStageId) : 0U;
+    const unsigned aLoadReq = (area && Readable(area + kAreaStageLoadPending, 1)) ? Rd<std::uint8_t>(area + kAreaStageLoadPending) : 0U;
+    const unsigned a314 = (area && Readable(area + kAreaReturnTitle, 1)) ? Rd<std::uint8_t>(area + kAreaReturnTitle) : 0U;
+    const std::uint32_t a318 = (area && Readable(area + kAreaReturnTitleStep, 4)) ? Rd<std::uint32_t>(area + kAreaReturnTitleStep) : 0U;
+    const unsigned a31c = (area && Readable(area + kAreaPauseFlag, 1)) ? Rd<std::uint8_t>(area + kAreaPauseFlag) : 0U;
+    const std::uint32_t aPt = (area && Readable(area + kAreaPtrCount, 4)) ? Rd<std::uint32_t>(area + kAreaPtrCount) : 0U;
+    int top38 = -1;
+    if (area && aPt > 0 && aPt <= 8) {
+        const std::uintptr_t top = P(area + kAreaStackBase + std::uintptr_t(aPt - 1) * 8);
+        if (top && Readable(top + 0x38, 1)) top38 = Rd<std::uint8_t>(top + 0x38);
+    }
+
+    const unsigned f50 = (fade && Readable(fade + kFadeBlackFlag, 1)) ? Rd<std::uint8_t>(fade + kFadeBlackFlag) : 0U;
+    const unsigned f54 = (fade && Readable(fade + kFadeState, 1)) ? Rd<std::uint8_t>(fade + kFadeState) : 0U;
+    const float f74 = (fade && Readable(fade + kFadeTimer, 4)) ? Rd<float>(fade + kFadeTimer) : -1.0f;
+
+    const std::uint32_t gQ = (gui && Readable(gui + kGuiNetErrorQueueCount, 4)) ? Rd<std::uint32_t>(gui + kGuiNetErrorQueueCount) : 0U;
+    const unsigned gE = (gui && Readable(gui + kGuiNetErrorWindowOpen, 1)) ? Rd<std::uint8_t>(gui + kGuiNetErrorWindowOpen) : 0U;
+    const unsigned gP = (gui && Readable(gui + kGuiPluralNetWindowOpen, 1)) ? Rd<std::uint8_t>(gui + kGuiPluralNetWindowOpen) : 0U;
+    const std::uint32_t gM = (gui && Readable(gui + kGuiModalStackCount, 4)) ? Rd<std::uint32_t>(gui + kGuiModalStackCount) : 0U;
+
+    auto readFsm = [&](std::size_t base, std::size_t slot) -> std::int32_t {
+        const std::size_t off = base + slot * kNetSessionStride;
+        return (net && Readable(net + off, 4)) ? static_cast<std::int32_t>(Rd<std::uint32_t>(net + off)) : -2;
+    };
+    auto readDrv = [&](std::size_t slot) -> std::int32_t {
+        const std::uintptr_t s = net ? P(net + kNetSessionPtrBase + slot * 8) : 0;
+        return (s && Readable(s + kNetDriverState, 4)) ? static_cast<std::int32_t>(Rd<std::uint32_t>(s + kNetDriverState)) : -2;
+    };
+
+    Log("diag[%s]: restart=%d opt(r=%d ao=%d ro=%d) modal=%d off=%d q(st=%d id=%d res=%d/%d dest=%u ov=%u%u%u%u) load=%d area(cur=%u prev=%u req=%u loadReq=%u d314=%u d318=%u d31c=%u pt=%u top38=%d) fade(f50=%u f54=%u f74=%.2f) gui(q=%u e=%u p=%u m=%u) net(s0=%d/%d s1=%d/%d d0=%d d1=%d)",
+        tag ? tag : "?", static_cast<int>(g.restart),
+        static_cast<int>(g.optReset), static_cast<int>(g.optAcceptOnly), static_cast<int>(g.optResetOnly),
+        IsNetworkErrorWindowOpenOrQueued() ? 1 : 0, IsOfflineTransitionPending() ? 1 : 0,
+        qSt, qId, qRes, qResEnd, qDest, ovE9, ovEA, ovEB, ovF0,
+        loadVal,
+        aCur, aPrev, aReq, aLoadReq, a314, a318, a31c, aPt, top38,
+        f50, f54, static_cast<double>(f74),
+        gQ, gE, gP, gM,
+        readFsm(kNetSessionFsmBase, 0), readFsm(kNetSessionSubFsmBase, 0),
+        readFsm(kNetSessionFsmBase, 1), readFsm(kNetSessionSubFsmBase, 1),
+        readDrv(0), readDrv(1));
+}
+
+void AbortForNetworkError(const char* where = "unknown")
+{
+    LogResetDiag(where);
     g.optResetOnly = 0;
     g.equipLoadout = 0;
     g.palicoLoadout = 0;
     g.restart = 0;
     SetMsgBit(kMsgNetError);
+}
+
+bool TryRecoverHubReturnGameThread(const char* why)
+{
+    const std::uintptr_t q = P(pQuest);
+    const std::uintptr_t area = P(pMhArea);
+    if (!ShouldRecoverHubLoad(q, area)) return false;
+    if (!ResolveHubReturnFns()) {
+        Log("network error recovery: hub return skipped (function signature mismatch) [%s]", why ? why : "?");
+        return false;
+    }
+    const std::uint32_t cur = Rd<std::uint32_t>(area + kAreaCurId);
+    const std::uint32_t hub = PickReturnHubStage(q, area);
+    const std::uint32_t qid = Rd<std::uint32_t>(q + 0x4C);
+    const std::uint32_t res = Rd<std::uint32_t>(q + 0x54);
+    if (qid != 0xFFFFFFFFU && res == 1U && g_questCancelAcceptedFn) {
+        g_questCancelAcceptedFn(q);
+    }
+    g_areaSetSpawnFn(area, 1U);
+    g_areaLoadStageFn(area, hub, 0U);
+    Log("network error recovery: triggered hub return %u->%u (prev qid=%u res=%u) [%s]",
+        cur, hub, qid, res, why ? why : "?");
+    return true;
 }
 
 void DisarmInjectedQuestAccept(std::uintptr_t o)
@@ -296,6 +468,9 @@ void OnApplyResetAndEquip(Ctx* c)
     ActiveCall call;
     if (!call) return;
     if ((c->rax & 0xFFFF) != 0x71D0) return;
+    if (g_pendingHubReturn.exchange(false, std::memory_order_acq_rel)) {
+        TryRecoverHubReturnGameThread("on_apply_pending");
+    }
     if (g.equipLoadout == 0 && g.restart != 1 &&
         g_pendingEquipApply.load(std::memory_order_relaxed) == 0) return;
 
@@ -377,30 +552,30 @@ void OnApplyResetAndEquip(Ctx* c)
 
     // ---------------- 重开 ----------------
     if (g.restart != 1) return;
-    if (IsNetworkErrorWindowOpenOrQueued()) { AbortForNetworkError(); return; }
+    if (IsNetworkErrorWindowOpenOrQueued()) { AbortForNetworkError("on_apply_modal"); return; }
     const std::uintptr_t ui = Ui();
-    if (!ui) { CantQ(); return; }
+    if (!ui) { LogResetDiag("on_apply_no_ui"); CantQ(); return; }
     const std::uintptr_t load = P(ui + 0x20);
-    if (!load || !Readable(load + 0x1D04, 4) || Rd<std::uint32_t>(load + 0x1D04) != 0) { CantQ(); return; }   // 正在读盘
+    if (!load || !Readable(load + 0x1D04, 4) || Rd<std::uint32_t>(load + 0x1D04) != 0) { LogResetDiag("on_apply_loading"); CantQ(); return; }   // 正在读盘
     const std::uintptr_t q = P(pQuest);
-    if (!q) { CantQ(); return; }
+    if (!q) { LogResetDiag("on_apply_no_quest"); CantQ(); return; }
     const std::uint32_t st = Rd<std::uint32_t>(q + 0x38);
     const bool offlinePending = IsOfflineTransitionPending();
 
     if (st == 4) {                                                     // skipR：结算画面
-        if (Rd<std::uint32_t>(q + 0x58) != 4) { CantQ(); return; }
+        if (Rd<std::uint32_t>(q + 0x58) != 4) { LogResetDiag("on_apply_st4_bad58"); CantQ(); return; }
         Wr<float>(q + 0x131A0, 3601.0f);                               // 把结算计时拨到头
         return;                                                        // restart 保持 1，回据点后接着走
     }
     if (st == 5) {                                                     // skipR2
-        if (Rd<std::uint32_t>(q + 0x58) != 4) { CantQ(); return; }
+        if (Rd<std::uint32_t>(q + 0x58) != 4) { LogResetDiag("on_apply_st5_bad58"); CantQ(); return; }
         Wr<std::uint32_t>(q + 0x38, 7);
         g.restart = 0;
         return;
     }
     // 在据点 / 调查：只重置没有可重置的任务，直接收工（不然会顺着去接任务）
     if (st == 1 || st == 0xD) {
-        if (offlinePending) { AbortForNetworkError(); return; }
+        if (offlinePending) { AbortForNetworkError("on_apply_hub_offline"); return; }
         // The original DLL calls the game's apply routine itself. Do not infer
         // success from this callback's timing, or apply during an expedition.
         if (g.palicoLoadout > 0) {
@@ -414,6 +589,7 @@ void OnApplyResetAndEquip(Ctx* c)
             }
         }
         if (g.optResetOnly) {
+            LogResetDiag("on_apply_no_quest_resetonly");
             g.optResetOnly = 0;
             g.restart = 0;
             SetMsgBit(kMsgNoQuest);
@@ -422,15 +598,15 @@ void OnApplyResetAndEquip(Ctx* c)
         g.restart = 3;
         return;
     }
-    if (st != 2 || Rd<std::uint32_t>(q + 0x54) != 2) { CantQ(); return; }   // 不在任务里
+    if (st != 2 || Rd<std::uint32_t>(q + 0x54) != 2) { LogResetDiag("on_apply_bad_state"); CantQ(); return; }   // 不在任务里
 
     // 先验证所有必要对象与重置函数均有效，再提交状态与执行重置（避免暴露瞬态无效 restart 值）
     const std::uintptr_t a = P(ui + 0xA8);
-    if (a < 0xB0) { CantQ(); return; }
+    if (a < 0xB0) { LogResetDiag("on_apply_no_menu"); CantQ(); return; }
     const std::uintptr_t rdi = a - 0xB0;
     const std::uintptr_t rsi = P(a + 0x260);
     const ResetApplyFn resetFn = ResolveResetApplyFn();
-    if (!rsi || !resetFn) { CantQ(); return; }
+    if (!rsi || !resetFn) { LogResetDiag("on_apply_no_resetfn"); CantQ(); return; }
 
     // optioncheck（CT：Restart+6 = 这一次只重置，用过就清掉）
     const bool resetOnly = g.optResetOnly != 0;
@@ -441,6 +617,7 @@ void OnApplyResetAndEquip(Ctx* c)
     if (!resetOnly && !offlinePending && !(g.optAcceptOnly == 1 || g.optReset == 1)) nextRestart = 2;   // 直接重开：拦住回据点
     if (!resetOnly && offlinePending) SetMsgBit(kMsgNetError);
     g.restart = nextRestart;
+    LogResetDiag("on_apply_before_resetfn");
 
     // ifquest：死了的话先补满血、把动作清零，免得重置卡在倒地状态
     const std::uintptr_t pl = P(P(pPlayerA) + 0x108);
@@ -481,6 +658,10 @@ void OnQuestLoad(Ctx* c)
     const std::uintptr_t o = c->rcx;
     const std::uintptr_t ui = Ui();
 
+    if (g_pendingHubReturn.exchange(false, std::memory_order_acq_rel)) {
+        TryRecoverHubReturnGameThread("questload_pending");
+    }
+
     const bool netErr = IsNetworkErrorWindowOpenOrQueued() || IsOfflineTransitionPending();
     if (g_armedAcceptObj.load(std::memory_order_acquire) == o) {
         const bool stillArmed = Readable(o + 0x2930, 8) && Readable(o + 0x2968, 8) &&
@@ -489,22 +670,31 @@ void OnQuestLoad(Ctx* c)
         if (!stillArmed) {
             g_armedAcceptObj.store(0, std::memory_order_release);
         } else if (netErr) {
+            LogResetDiag("questload_disarm");
             DisarmInjectedQuestAccept(o);
             g_armedAcceptObj.store(0, std::memory_order_release);
             g.restart = 0;
             SetMsgBit(kMsgNetError);
+            TryRecoverHubReturnGameThread("questload_disarm");
             return;
         }
     }
 
     if (g.restart == 2 && netErr) {
+        LogResetDiag("questload_s2_neterr");
         g.restart = 0;
         SetMsgBit(kMsgNetError);
         return;
     }
 
     if (g.restart == 4) {                                              // goquest
-        if (netErr) { g.restart = 0; SetMsgBit(kMsgNetError); return; }
+        if (netErr) {
+            LogResetDiag("questload_s4_neterr");
+            g.restart = 0;
+            SetMsgBit(kMsgNetError);
+            TryRecoverHubReturnGameThread("questload_s4_neterr");
+            return;
+        }
         const std::uintptr_t r = ui ? P(ui + 0x3B8) : 0;
         if (!r) return;
         c->rax = r;
@@ -521,7 +711,13 @@ void OnQuestLoad(Ctx* c)
         return;
     }
     if (g.restart != 3 || !ui) return;
-    if (netErr) { g.restart = 0; SetMsgBit(kMsgNetError); return; }
+    if (netErr) {
+        LogResetDiag("questload_s3_neterr");
+        g.restart = 0;
+        SetMsgBit(kMsgNetError);
+        TryRecoverHubReturnGameThread("questload_s3_neterr");
+        return;
+    }
 
     const std::uintptr_t load = P(ui + 0x20);
     c->rax = load;
@@ -1055,6 +1251,7 @@ void ClearPendingAfterDrain()
     g_departureItem.store(0, std::memory_order_release);
     g_departureSlot.store(0, std::memory_order_release);
     g_deferredUnsafeEquipWarning.store(false, std::memory_order_release);
+    g_pendingHubReturn.store(false, std::memory_order_release);
     g_pendingLink = false;
     g_hasPendingLink = false;
     g.message = 0;
@@ -1265,7 +1462,7 @@ void RequestRestart(const Config& cfg)
         return;
     }
     if (g.restart != 0) return;
-    if (IsNetworkErrorWindowOpenOrQueued()) { Chat(NetworkErrorCancelText()); return; }
+    if (IsNetworkErrorWindowOpenOrQueued()) { LogResetDiag("req_restart_modal"); Chat(NetworkErrorCancelText()); return; }
     // 重开将按当前 Active 配置排队，不能在重开完后再补套旧的面板选择。
     g_pendingEquipApply.store(0, std::memory_order_release);
     g_externalAllowInQuest.store(false, std::memory_order_release);
@@ -1286,8 +1483,10 @@ void RequestRestart(const Config& cfg)
     g_itemEntry.BeginReset(fromHub, originSlot);
     g_pendingSetItem = 0; g_explicitHubItem = false; g_immediateSetItem = false; g_hasPendingLink = false;
     g_refillPlan = {}; g_refillRequest.store(false, std::memory_order_release);
+    g_pendingHubReturn.store(false, std::memory_order_release);
     g_restartWatchdog.Reset();
     g.restart = 1;
+    LogResetDiag("req_restart_armed");
 }
 
 // 只重置（原 IN-Q 的 Reset only，CT 里是 [Restart+6]）：把当前任务重置掉、回据点，
@@ -1303,15 +1502,17 @@ void RequestResetOnly()
         return;
     }
     if (g.restart != 0) return;
-    if (IsNetworkErrorWindowOpenOrQueued()) { Chat(NetworkErrorCancelText()); return; }
+    if (IsNetworkErrorWindowOpenOrQueued()) { LogResetDiag("req_resetonly_modal"); Chat(NetworkErrorCancelText()); return; }
     g_restartItemFromHub.store(false, std::memory_order_release);
     g_restartDepartureItem.store(0, std::memory_order_release);
     g_itemEntry.BeginReset(false, SaveSlot());
     g_pendingSetItem = 0; g_explicitHubItem = false; g_immediateSetItem = false; g_hasPendingLink = false;
     g_refillPlan = {}; g_refillRequest.store(false, std::memory_order_release);
+    g_pendingHubReturn.store(false, std::memory_order_release);
     g.optResetOnly = 1;
     g_restartWatchdog.Reset();
     g.restart = 1;
+    LogResetDiag("req_resetonly_armed");
 }
 
 bool RequestPouchRefill(const Config& cfg, bool ignoreHotkeyGate)
@@ -1555,10 +1756,13 @@ bool CheckNetworkErrorCancel(const Config& cfg)
     const bool cancel = cfg.enabled && wasEnabled && g.restart != 0 &&
                         (modalNow || (offlineNow && g.restart >= 2));
     if (cancel) {
+        LogResetDiag("tick_neterr_cancel");
+        const bool needHubReturn = (stage >= 3) && ShouldRecoverHubLoad(P(pQuest), P(pMhArea));
         RestoreRadial();
         ClearPendingAfterDrain();
-        Log("network error guard: cancelled restart stage %d (modal=%d offline=%d)",
-            stage, modalNow ? 1 : 0, offlineNow ? 1 : 0);
+        if (needHubReturn) g_pendingHubReturn.store(true, std::memory_order_release);
+        Log("network error guard: cancelled restart stage %d (modal=%d offline=%d hubReturn=%d)",
+            stage, modalNow ? 1 : 0, offlineNow ? 1 : 0, needHubReturn ? 1 : 0);
     }
     if (wasEnabled) OpenEntrances();
     if (cancel) Chat(NetworkErrorCancelText());
@@ -1590,6 +1794,7 @@ bool CheckStuckQuestTeardown(const Config& cfg, std::uint64_t now)
     bool recovered = false;
     const std::uintptr_t qNow = P(pQuest);
     if (cfg.enabled && wasEnabled && !IsNetworkErrorWindowOpenOrQueued() && IsStuckQuestTeardown(qNow)) {
+        LogResetDiag("stuck_teardown_before");
         RestoreRadial();
         ClearPendingAfterDrain();
         const std::uint32_t prevResEnd = Rd<std::uint32_t>(qNow + 0x58);
@@ -1609,7 +1814,74 @@ bool CheckStuckQuestTeardown(const Config& cfg, std::uint64_t now)
                                  "Better-IN-Q：回線切断によるクエスト終了スタックを検出したため、拠点への安全な帰還を実行しました"));
     return recovered;
 }
+
+// Post-ExitQuest / post-BaseLoad2 black-screen detector & recovery:
+// Watches sQuest+0x38==1 on a non-hub map (either id==-1/res==0 or id!=-1/res==1).
+// Logs diagnostic snapshots (read-only) and, if stuck pure black (f50==1, load==0)
+// with no stage load pending, queues a safe game-thread hub return once.
+bool g_postExitDiagTiming = false;
+std::uint64_t g_postExitDiagSince = 0;
+std::uint32_t g_postExitDiagArea = 0;
+bool g_postExitDiagLogged = false;
+bool g_postExitDiagLoggedNoModal = false;
+bool g_postExitRecoveryQueued = false;
+
+void CheckStuckPostExitDiag(const Config& cfg, std::uint64_t now)
+{
+    if (!cfg.enabled || !Enabled() || !g_ready) {
+        g_postExitDiagTiming = false;
+        g_postExitDiagSince = 0;
+        g_postExitDiagArea = 0;
+        g_postExitDiagLogged = false;
+        g_postExitDiagLoggedNoModal = false;
+        g_postExitRecoveryQueued = false;
+        return;
+    }
+    const std::uintptr_t q = P(pQuest);
+    const std::uintptr_t area = P(pMhArea);
+    if (!ShouldRecoverHubLoad(q, area)) {
+        g_postExitDiagTiming = false;
+        g_postExitDiagSince = 0;
+        g_postExitDiagArea = 0;
+        g_postExitDiagLogged = false;
+        g_postExitDiagLoggedNoModal = false;
+        g_postExitRecoveryQueued = false;
+        return;
+    }
+    const std::uint32_t cur = Rd<std::uint32_t>(area + kAreaCurId);
+    if (!g_postExitDiagTiming || g_postExitDiagArea != cur || now < g_postExitDiagSince) {
+        g_postExitDiagTiming = true;
+        g_postExitDiagArea = cur;
+        g_postExitDiagSince = now;
+        g_postExitDiagLogged = false;
+        g_postExitDiagLoggedNoModal = false;
+        g_postExitRecoveryQueued = false;
+        return;
+    }
+    if (now - g_postExitDiagSince < kStuckTeardownTimeoutMs) return;
+    const bool modalOpen = IsNetworkErrorWindowOpenOrQueued();
+    if (!g_postExitDiagLogged) {
+        g_postExitDiagLogged = true;
+        if (!modalOpen) g_postExitDiagLoggedNoModal = true;
+        LogResetDiag(modalOpen ? "stuck_post_exit_modal" : "stuck_post_exit_nomodal");
+    } else if (!modalOpen && !g_postExitDiagLoggedNoModal) {
+        g_postExitDiagLoggedNoModal = true;
+        LogResetDiag("stuck_post_exit_after_modal");
+    }
+    // If stuck pure black with no active load or restart, queue safe hub return once.
+    const std::uintptr_t fade = P(pMhFade);
+    const std::uintptr_t ui = Ui();
+    const std::uintptr_t load = ui ? P(ui + 0x20) : 0;
+    const bool isBlack = fade && Readable(fade + kFadeBlackFlag, 1) && Rd<std::uint8_t>(fade + kFadeBlackFlag) != 0U;
+    const bool isIdle = !load || (Readable(load + 0x1D04, 4) && Rd<std::uint32_t>(load + 0x1D04) == 0U);
+    if (!g_postExitRecoveryQueued && g.restart == 0 && isBlack && isIdle) {
+        g_postExitRecoveryQueued = true;
+        g_pendingHubReturn.store(true, std::memory_order_release);
+        LogResetDiag("stuck_post_exit_queue_hub_return");
+    }
+}
 } // namespace
+
 
 // ---------------------------------------------------------------------------
 //  每 100ms（CT 的 Lua 定时器）
@@ -1619,6 +1891,7 @@ void Tick(const Config& cfg)
     const std::uint64_t tickNow = ::GetTickCount64();
     if (CheckNetworkErrorCancel(cfg)) return;
     if (CheckStuckQuestTeardown(cfg, tickNow)) return;
+    CheckStuckPostExitDiag(cfg, tickNow);
     if (CheckRestartWatchdog(cfg, tickNow)) return;
     ActiveCall call;
     if (!call) return;

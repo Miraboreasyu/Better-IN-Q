@@ -38,15 +38,36 @@ constexpr std::uintptr_t pFood      = EXE + 0x500ECA0;    // 猫饭
 constexpr std::uintptr_t pPlayerA   = EXE + 0x50EC7E8;    // +108 → 玩家
 constexpr std::uintptr_t pPlayerB   = EXE + 0x50EC750;    // +108 → 玩家（据点状态）
 constexpr std::uintptr_t pPlayerRoot = EXE + 0x50139A0;   // 和模组制作器同一个：+50 = 玩家实体（在场景里）
+constexpr std::uintptr_t pMhArea    = EXE + 0x51C42B8;    // sMhArea::Instance (verified 0x141ac0fc0 / 0x141ac1500)
+constexpr std::uintptr_t pMhFade    = EXE + 0x500DED0;    // sMhFade::Instance (verified 0x141b6125e / 0x141ac15fd)
 constexpr std::uintptr_t pMhNetwork = EXE + 0x51C46B8;    // sMhNetwork::Instance (verified 0x14025718f / 0x141b0c3c2)
 
 // ---- sMhGUI / sMhNetwork 网络错误与弹窗状态（15.23 汇编核验）----
+constexpr std::size_t kGuiModalStackCount     = 0x1438;   // uint32: modal stack count
 constexpr std::size_t kGuiNetErrorQueueCount  = 0x13D50;  // uint32: queued alerts for uGUINetworkErrorWindow (0x141ad9fe2)
 constexpr std::size_t kGuiNetErrorWindow      = 0x13D78;  // uGUINetworkErrorWindow* (0x141ad9fea)
 constexpr std::size_t kGuiPluralNetWindow     = 0x13DC0;  // uGUIPluralNetworkWindow* (0x141ada10e)
 constexpr std::size_t kGuiNetErrorWindowOpen  = 0x146C1;  // uint8: cached open flag (0x141ada0a1)
 constexpr std::size_t kGuiPluralNetWindowOpen = 0x146C5;  // uint8: cached open flag (0x141ada146)
+constexpr std::size_t kNetSessionPtrBase      = 0x258;    // nNetwork__Session* [2] (0=quest, 1=hub), +0x168 mDriver.mState
+constexpr std::size_t kNetDriverState         = 0x168;    // int32: mDriver.mState (0=closed, 1=open, 6=transition)
 constexpr std::size_t kNetOfflinePopupPending = 0x51C17;  // uint8: pending offline-mode popup (0x141b046b0 / 0x140257196)
+constexpr std::size_t kNetSessionFsmBase      = 0x53388;  // int32 stride 0xAE0: session FSM (case 3 -> 0x22E)
+constexpr std::size_t kNetSessionSubStateBase = 0x53390;  // int32 stride 0xAE0
+constexpr std::size_t kNetSessionSubFsmBase   = 0x533A0;  // int32 stride 0xAE0 (case 3 -> 0x21E)
+constexpr std::size_t kNetSessionStride       = 0xAE0;
+constexpr std::size_t kAreaPtrCount           = 0x803C;   // uint32: mAreaPt
+constexpr std::size_t kAreaStackBase          = 0x8048;   // void*[]
+constexpr std::size_t kAreaReturnTitle        = 0xD314;   // uint8: return-to-title flag
+constexpr std::size_t kAreaReturnTitleStep    = 0xD318;   // uint32: return-to-title step
+constexpr std::size_t kAreaPauseFlag          = 0xD31C;   // uint8
+constexpr std::size_t kAreaPendingStageId     = 0xD320;   // uint32
+constexpr std::size_t kAreaPrevId             = 0xD324;   // uint32
+constexpr std::size_t kAreaCurId              = 0xD328;   // uint32
+constexpr std::size_t kAreaStageLoadPending   = 0xD330;   // uint8
+constexpr std::size_t kFadeBlackFlag          = 0x50;     // uint8: fade done / black
+constexpr std::size_t kFadeState              = 0x54;     // uint8
+constexpr std::size_t kFadeTimer              = 0x74;     // float
 
 // ---- 游戏里的函数/虚表（CT 里直接写成 exe+偏移的那些）----
 constexpr std::uintptr_t kVtEquipApply   = EXE + 0x30CB600;
@@ -59,6 +80,9 @@ constexpr std::uintptr_t kItemLoadoutCmd = EXE + 0x3460708;
 constexpr std::uintptr_t kItemLoadoutCmd2 = EXE + 0x33F96F0;
 constexpr std::uintptr_t kSystemMessage  = EXE + 0x1A540D0;   // 模组制作器在用的那个
 constexpr std::uintptr_t kSystemMessageMgr = EXE + 0x500CE70;
+constexpr std::uintptr_t kFnAreaSetSpawn = EXE + 0x1AC2600;   // sMhArea::setSpawnFlag (mov [rcx+0xD2D0], edx; ret)
+constexpr std::uintptr_t kFnAreaLoadStage = EXE + 0x1AC0FC0;  // sMhArea::loadStage(area, stageId, flag)
+constexpr std::uintptr_t kFnQuestCancelAccepted = EXE + 0x1B661E0; // cancels active/accepted quest safely via LeaveQuest
 
 constexpr std::uint32_t kSaveSlotSize = 0x26CC00;
 
