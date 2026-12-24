@@ -58,11 +58,19 @@ Better-IN-Q 只在界面、bug 修复和使用体验上做了优化，没有参�
 - 相比原版 IN-Q：做成插件，不再有「开游戏检测不到」；修了道具套装排过序后套错的问题；修了黑龙开局脱衣装
 - 可选外部自动化 C ABI v1（[`include/betterinq_api.h`](include/betterinq_api.h)）：导出 `BetterINQ_AcquireApi` / `BetterINQ_IsInstalled`，接口统一使用 `BETTERINQ_CALL`（MSVC / MinGW 为 `__cdecl`）；`BetterINQ_IsInstalled()` 返回 `TRUE`。调用方调用 `AcquireApi` / `GetStatus` / `GetCommandStatus` 前应清零输出结构体，或填好 `structSize = sizeof(*out)`；`AcquireApi` 先校验 `apiVersion` 与 `structSize` 再清零输出表，校验同进程模块白名单并签发会话（会话期间固定 DLL，关闭或进程退出时排空在途调用）。状态查询返回已发布快照；会话配置覆盖与持久化，以及重开 / 只重置 / 应用套装 / 补满道具 / 取消待办等指令异步入队，受装载态与安全门控约束（卸载态下普通命令返回 `BETTERINQ_ERR_DORMANT`，`CancelPending` 不受该限制）。`BetterINQ.ini` 的 `[Api]`（`Enabled` / `Whitelist`）默认关闭且白名单为空，不随 `.biq` 便携备份导出；导入 `.biq` 时保留本机 `[Api]` 设置
 
+## 下载通道
+
+| 通道 | 固定入口 | 说明 |
+| :--- | :--- | :--- |
+| **Release（正式版）** | https://github.com/Miraboreasyu/Better-IN-Q/releases/latest | 推荐大多数玩家使用 |
+| **Pre-release（测试版）** | https://github.com/Miraboreasyu/Better-IN-Q/releases | 带 `Pre-release` 标记的测试版 |
+| **Nightly（每日构建）** | https://github.com/Miraboreasyu/Better-IN-Q/releases/tag/nightly | 固定链接，自动随 `main` 更新 |
+
 ## 安装（玩家）
 
 1. 先装好 Stracker's Loader（游戏根目录要有 `dinput8.dll` 和 `loader.dll`）。
-2. 下载 Release 里的 `Better-IN-Q v1.0.0.zip`，用狩技 MOD 盒子安装，或者直接解压到游戏根目录。
-3. 进游戏，回到据点时聊天框出现「Better-IN-Q 1.0.0 已就绪」就装好了。
+2. 下载 Release 里的 `Better-IN-Q v1.0.1.zip`，用狩技 MOD 盒子安装，或者直接解压到游戏根目录。
+3. 进游戏，回到据点时聊天框出现「Better-IN-Q 1.0.1 已就绪」就装好了。
 
 卸载：删除 `nativePC\plugins\BetterINQ.dll` 即可（配置和日志在 `nativePC\plugins\BetterINQ\`，不需要可一并删除）。
 

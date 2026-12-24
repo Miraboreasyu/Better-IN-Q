@@ -1,4 +1,4 @@
-Better-IN-Q v1.0.0
+Better-IN-Q v1.0.1
 面板操作说明 / Panel Guide
 =========================
 

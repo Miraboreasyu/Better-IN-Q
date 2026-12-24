@@ -53,7 +53,7 @@ volatile LONG g_teardown = 0;   // 窗口已销毁/进程在退出，这时候�
 // 窗口已经没了、我们正在收尾：异常处理器从此一律不碰（见 OnCrash）。
 std::atomic<bool> g_exiting{false};
 std::atomic<long> g_inCrash{0};
-const char* const kVersion = "1.0.0";
+const char* const kVersion = "1.0.1";
 #if __has_include("build_info.h")
 #include "build_info.h"
 #endif
