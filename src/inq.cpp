@@ -12,6 +12,7 @@
 #include "game.h"
 #include "gamedata.h"
 #include "hook.h"
+#include "meal_roster.h"
 #include "palico_apply.h"
 #include "i18n.h"
 #include "log.h"
@@ -210,6 +211,25 @@ bool IsOfflineTransitionPending()
 // Tracks the exact uGUITicketWindow instance armed with BIQ's kQuestAcceptCmd
 // so a concurrent network error can disarm only our own injected accept.
 std::atomic<std::uintptr_t> g_armedAcceptObj{0};
+
+// 本机玩家猫饭（8 个数）在名册里的地址（见 meal_roster.h）。找不到返回 0。
+// 暂时不在册（正在重新登记）时，上次那一格还空着就先用它。
+std::atomic<int> g_mealSlot{Roster::kLegacySlot};
+std::uintptr_t MealAddr()
+{
+    const std::uintptr_t pf = P(pFood);
+    if (!pf || !Readable(pf, Roster::kBytes)) return 0;
+    const auto* r = reinterpret_cast<const std::uint8_t*>(pf);
+    const int i = Roster::LocalSlot(r);
+    const int prev = g_mealSlot.load(std::memory_order_relaxed);
+    if (i >= 0) {
+        if (i != prev) Log("meal: local player at roster slot %d", i);
+        g_mealSlot.store(i, std::memory_order_relaxed);
+        return pf + Roster::MealOffset(i);
+    }
+    if (Roster::Used(r, prev)) return 0;
+    return pf + Roster::MealOffset(prev);
+}
 // Set when a direct restart (BaseLoad2 skipped loadStage(hub)) is aborted by a
 // network error or stuck in post-ExitQuest black screen on a non-hub map.
 std::atomic<bool> g_pendingHubReturn{false};
@@ -629,10 +649,19 @@ void OnApplyResetAndEquip(Ctx* c)
     }
 
     // resetmain：在游戏线程里直接触发游戏自己的重置函数，不改动 msgPlay 原寄存器
+    // 重置等于替玩家点一下菜单里的「返回据点」。游戏点的是光标停着的那一项，不一定是第 0 项：
+    // 从菜单进过名片这类界面，光标就留在那一项上，菜单关了也不归零。CT 只换第 0 项，点到的就还是名片。
+    // 所以光标在哪一项，就把哪一项换成「返回据点」（移植自上游 goldenplums2003/Better-IN-Q 4eb4aa3）。
+    const std::uintptr_t list = rsi + 0x1850;
+    std::uint32_t cur = Readable(list + 0x1D8, 0xA0) ? Rd<std::uint32_t>(list + 0x274) : 0;
+    const std::uint32_t count = Readable(list + 0x1D8, 4) ? Rd<std::uint32_t>(list + 0x1D8) : 0;
+    if (cur >= (std::min<std::uint32_t>)(count, 32)) cur = 0;   // +1D8 = 一共几项
+    if (Writable(list + 0x274, 4)) Wr<std::uint32_t>(list + 0x274, cur);
+    Log("reset: menu cursor at item %u (of %u)", cur, count);
     Wr<std::uint64_t>(rsi + 0x2478, kResetCmd);
-    Wr<std::uint64_t>(rsi + 0x2480, rsi + 0x1850);
+    Wr<std::uint64_t>(rsi + 0x2480, list);
     Wr<std::uint64_t>(rsi + 0x24B0, rsi + 0x2478);
-    Wr<std::uint64_t>(rdi + 0x2AD0, kResetCmd2);
+    Wr<std::uint64_t>(rdi + 0x2AD0 + std::uintptr_t(cur) * 8, kResetCmd2);
     Wr<std::uint32_t>(rdi + 0x1DB4, 2);
     Wr<std::uint8_t>(rdi + 0x2348, 0xC9);
     Wr<float>(rsi + 0x2410, 10.0f);
@@ -930,7 +959,7 @@ bool Install(const Config& cfg, std::string& report)
             Log("item departure: hook unavailable (%zu matches)",depart.size());
         } else Log("item departure: pre-depart hook installed");
     }
-    (void)hook::SealArena();
+    // Sealed by main after audio_fix also commits its stubs into the shared arena.
     ApplyOptions(cfg);
     g_ready = core;
     return core;
@@ -2019,18 +2048,18 @@ void Tick(const Config& cfg)
     if (canSubmitItem) ServiceItemRefill(slot, ::GetTickCount64());
     else g_refillPlan = {};
 
-    // 猫饭：只在明确选中预设时于读盘期间写入（CT：pfood+19A4+i*4，i=1..8）。
+    // 猫饭：只在明确选中预设时于读盘期间写入本机玩家在名册里的那一格（见 meal_roster.h）。
     // 未选（0/-1）不覆盖；数值相同不能证明是我们写的，也可能是玩家手动吃的。
     if (pload && Rd<std::uint32_t>(pload + 0x1D04) != 0) {
-        const std::uintptr_t pf = P(pFood);
+        const std::uintptr_t mealAddr = MealAddr();
         auto it = cfg.foods.find((int)g.food);
-        if (pf && g.food > 0 && it != cfg.foods.end()) {
+        if (mealAddr && g.food > 0 && it != cfg.foods.end()) {
             const FoodPreset& f = it->second;
             // 空预设是「清空猫饭」，耐力照 0 写；正常一顿饭食堂只给 +50。
             const std::int32_t stamina = canteen::Neutral(f.hp, f.stamina, f.attack, f.defense, f.elemRes, f.skill) ? 0 : 2;
             const std::int32_t v[8] = {f.hp, stamina, f.attack, f.defense, f.elemRes,
                                        f.skill[0], f.skill[1], f.skill[2]};
-            for (int i = 0; i < 8; ++i) Wr<std::int32_t>(pf + 0x19A8 + i * 4, v[i]);
+            for (int i = 0; i < 8; ++i) Wr<std::int32_t>(mealAddr + i * 4, v[i]);
         }
     }
 

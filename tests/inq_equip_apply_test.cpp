@@ -143,7 +143,7 @@ int main()
     // never a fake classifier seam, for request and hook-side safety checks.
     std::vector<unsigned char> save(0xB0), slot(0x140500), base(0x15000), ui(0x400),
         load(0x1D10), equipUi(0x3000), pageUi(0x300), indexUi(0x300), objects(0x2B40),
-        food(0x1A00), quest(0x100), itemUi(0x100);
+        food(Roster::kBytes), quest(0x100), itemUi(0x100);
     auto At = [](std::vector<unsigned char>& v) { return reinterpret_cast<std::uintptr_t>(v.data()); };
     Put(game::pSave, At(save)); Put(At(save) + 0xA8, At(slot));
     Put(game::pUiBase, At(base)); Put(At(base) + 0x278, At(ui));
@@ -153,6 +153,43 @@ int main()
     Put(At(equipUi) + 0x2960, At(pageUi)); Put(At(equipUi) + 0x2958, At(indexUi));
     Put(At(objects) + 0x80 + 0x470, At(objects) + 0x5E0);
     Put(game::pFood, At(food)); Put(game::pQuest, At(quest));
+    // Roster fixture: every slot empty except the local player at the legacy slot 3 (+0x19A8),
+    // matching a fresh launch where the save-select screen took slots 0..2.
+    {
+        const std::uint64_t me = 0x0110000112345678ull;
+        auto seat = [&](int i, std::uint64_t key, std::int32_t a, std::int32_t b) {
+            const std::uintptr_t e = At(food) + Roster::kFirst + std::uintptr_t(i) * Roster::kSize;
+            Put<std::uint64_t>(e + 8, key); Put<std::int32_t>(e + 0x10, a); Put<std::int32_t>(e + 0x14, b);
+        };
+        auto clear = [&] { for (int i = 0; i < Roster::kCount; ++i) seat(i, ~0ull, -1, -1); };
+        const auto* r = reinterpret_cast<const std::uint8_t*>(food.data());
+        clear();
+        Put<std::uint64_t>(At(food) + Roster::kLocalKey, me);
+        CHECK(Roster::LocalSlot(r) == -1, "roster: unregistered local player is not found");
+        for (int i = 0; i < 3; ++i) seat(i, i + 1, 100 + i, -1);
+        seat(3, me, 0, 0);
+        CHECK(Roster::LocalSlot(r) == 3 && Roster::MealOffset(3) == 0x19A8,
+              "roster: fresh launch puts local player at slot 3 (+0x19A8)");
+        CHECK(MealAddr() == At(food) + 0x19A8, "MealAddr resolves legacy slot on fresh launch");
+        clear();
+        seat(0, me, -1, 2);
+        seat(3, 0x0110000187654321ull, 1, -1);
+        CHECK(Roster::LocalSlot(r) == 0 && Roster::MealOffset(0) == 0x3E8,
+              "roster: re-registered local player at slot 0, teammate at slot 3");
+        CHECK(MealAddr() == At(food) + 0x3E8, "MealAddr follows the local player, not hard-coded slot 3");
+        clear();
+        seat(5, me, -1, -1);
+        seat(9, me, 4, -1);
+        CHECK(Roster::LocalSlot(r) == 9 && !Roster::Used(r, 5), "roster: stale key in an empty slot is ignored");
+        seat(9, ~0ull, -1, -1);
+        seat(23, me, 0, -1);
+        CHECK(Roster::LocalSlot(r) == 23, "roster: last slot is found");
+        // Restore the canonical fresh-launch layout for the meal tests below.
+        clear();
+        for (int i = 0; i < 3; ++i) seat(i, i + 1, 100 + i, -1);
+        seat(3, me, 0, 0);
+        (void)MealAddr();
+    }
     Put<std::uint32_t>(At(quest) + 0x38, 1);
     cfg.enabled = true;
     CHECK(!RequestEquipApply(cfg, "1"), "Dormant refuses requests");
@@ -611,6 +648,39 @@ int main()
           game::Rd<std::uint64_t>(At(resetBuf) + 0x2478) == game::kResetCmd &&
           shifted.rax == game::EXE + 0x35171D0 && shifted.rbx == shiftedAnimA,
           "in-quest reset executes directly with shifted heap anim and preserves msgPlay registers");
+
+    // Menu cursor left on another entry (e.g. after opening Guild Card): replace that entry, not entry 0.
+    {
+        CancelPending();
+        const std::uintptr_t list = At(resetBuf) + 0x1850;
+        Put<std::uint32_t>(list + 0x1D8, 4);   // 4 menu entries
+        Put<std::uint32_t>(list + 0x274, 2);   // cursor on entry 2
+        Put<std::uint64_t>(At(aBase) + 0x2AD0, 0);
+        Put<std::uint64_t>(At(aBase) + 0x2AD0 + 16, 0);
+        Put<std::uint32_t>(At(quest) + 0x38, 2);
+        Put<std::uint32_t>(At(quest) + 0x54, 2);
+        RequestRestart(cfg);
+        g_guiAnchorAnim = 0;
+        OnApplyResetAndEquip(&shifted);
+        CHECK(game::Rd<std::uint64_t>(At(aBase) + 0x2AD0 + 16) == game::kResetCmd2 &&
+              game::Rd<std::uint64_t>(At(aBase) + 0x2AD0) == 0 &&
+              game::Rd<std::uint32_t>(list + 0x274) == 2,
+              "reset replaces the entry under the menu cursor (cursor=2)");
+        // Out-of-range cursor falls back to entry 0.
+        CancelPending();
+        Put<std::uint32_t>(list + 0x274, 7);
+        Put<std::uint64_t>(At(aBase) + 0x2AD0, 0);
+        Put<std::uint32_t>(At(quest) + 0x38, 2);
+        Put<std::uint32_t>(At(quest) + 0x54, 2);
+        RequestRestart(cfg);
+        g_guiAnchorAnim = 0;
+        OnApplyResetAndEquip(&shifted);
+        CHECK(game::Rd<std::uint64_t>(At(aBase) + 0x2AD0) == game::kResetCmd2 &&
+              game::Rd<std::uint32_t>(list + 0x274) == 0,
+              "out-of-range menu cursor falls back to entry 0");
+        Put<std::uint32_t>(list + 0x1D8, 0);
+        Put<std::uint32_t>(list + 0x274, 0);
+    }
 
     // Stale anchor (>100ms) re-latches onto a new animation after scene UI reload
     CancelPending();

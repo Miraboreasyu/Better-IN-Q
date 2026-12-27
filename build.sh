@@ -34,11 +34,11 @@ IMGUI_CORE="out/obj/imgui.o out/obj/imgui_draw.o out/obj/imgui_tables.o out/obj/
 IMGUI_ALL="$IMGUI_CORE out/obj/imgui_impl_dx11.o out/obj/imgui_impl_dx12.o out/obj/imgui_impl_win32.o"
 
 mhw_hook_objs() {
-    for f in memory ctx_hook; do
+    for f in memory ctx_hook relay; do
         [ out/obj/mhw_hook_$f.o -nt $MH/src/$f.cpp ] || g++ -c -O2 -std=c++17 -I$MH/include -o out/obj/mhw_hook_$f.o $MH/src/$f.cpp
     done
 }
-MHW_HOOK_OBJS="out/obj/mhw_hook_memory.o out/obj/mhw_hook_ctx_hook.o"
+MHW_HOOK_OBJS="out/obj/mhw_hook_memory.o out/obj/mhw_hook_ctx_hook.o out/obj/mhw_hook_relay.o"
 
 if [ "$WHAT" = "dll" ] || [ "$WHAT" = "all" ]; then
     echo "==> BetterINQ.dll"

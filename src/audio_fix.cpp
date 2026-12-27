@@ -39,7 +39,8 @@ constexpr std::uint64_t kRecoveryIdleMs = 100ULL;
 using TriggerAreaTransitionFn = void (*)(std::uintptr_t mgr, std::uint32_t prevArea,
                                          std::uint32_t curArea, std::uint32_t type);
 
-mhw_hook::CtxArena g_arena;
+// Shares the DLL-wide arena with inq (sealed by main once both have installed).
+mhw_hook::CtxArena& g_arena = mhw_hook::SharedArena();
 bool g_installed = false;
 
 std::atomic<bool> g_pendingAreaEnter{false};
@@ -201,13 +202,8 @@ bool InstallLoadClearObserver()
 void Install()
 {
     if (g_installed) return;
-    if (!g_arena.Init(EXE + 0x1000, EXE + 0x2E13000, 0x1000)) {
-        Log("audio-fix: failed to reserve near arena");
-        return;
-    }
     const bool gateOk = InstallAreaTransGate();
     const bool obsOk  = gateOk && InstallLoadClearObserver();
-    (void)g_arena.SealExecuteRead();
     g_installed = gateOk && obsOk;
     if (g_installed) {
         Log("audio-fix: installed area-transition pairing guard");

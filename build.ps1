@@ -94,7 +94,7 @@ $ImGuiObjs = @("imgui", "imgui_draw", "imgui_tables", "imgui_widgets",
 $ImGuiCore = $ImGuiObjs[0..3]
 
 function Build-MhwHook {
-    foreach ($f in @("memory", "ctx_hook")) {
+    foreach ($f in @("memory", "ctx_hook", "relay")) {
         $code = Join-Path $MH "src\$f.cpp"
         $objf = Join-Path $Obj "mhw_hook_$f.obj"
         if ((Test-Path $objf) -and ((Get-Item $objf).LastWriteTime -ge (Get-Item $code).LastWriteTime)) { continue }
@@ -103,7 +103,7 @@ function Build-MhwHook {
     }
 }
 
-$MhwHookObjs = @("memory", "ctx_hook") | ForEach-Object { Join-Path $Obj "mhw_hook_$_.obj" }
+$MhwHookObjs = @("memory", "ctx_hook", "relay") | ForEach-Object { Join-Path $Obj "mhw_hook_$_.obj" }
 
 # ---- 2. 插件 DLL ----
 if ($What -eq "dll" -or $What -eq "all") {

@@ -7,7 +7,10 @@
 namespace hook {
 namespace {
 
-mhw_hook::CtxArena g_arena;
+// One arena for the whole DLL (inq + audio_fix share it); far chunks + cave relays
+// take over when the rel32 window is crowded by other mods.
+mhw_hook::CtxArena& g_arena = mhw_hook::SharedArena();
+bool g_initOk = false;
 
 } // namespace
 
@@ -19,7 +22,8 @@ bool InitArena(std::uintptr_t lo, std::uintptr_t hi, std::size_t size)
         lo = modLo;
         hi = modHi;
     }
-    return g_arena.Init(lo, hi, size);
+    g_initOk = g_arena.Init(lo, hi, size);
+    return g_initOk;
 }
 
 bool SealArena()
@@ -29,7 +33,7 @@ bool SealArena()
 
 std::uintptr_t ArenaBase()
 {
-    return g_arena.Base();
+    return g_initOk ? g_arena.Base() : 0U;
 }
 
 std::uintptr_t Commit(const Emitter& e)
