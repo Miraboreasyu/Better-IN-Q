@@ -9,6 +9,7 @@
 //
 //  发现新版本后只提示版本号并允许用户点击按钮通过浏览器打开 Release 页面。
 // ============================================================================
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -64,10 +65,28 @@ Status Evaluate(const std::string& json, Channel ch,
                 const std::string& currentVersion,
                 const std::string& currentCommit);
 
-void StartCheck(Channel ch, const std::string& currentVersion, const std::string& currentCommit);
-void Reset();
-Status GetStatus();
-void Stop();
+struct SharedState;
+
+// Owned by the plugin's Worker, never by a DLL static destructor. Reset and
+// Stop discard results without waiting for WinHTTP. Only Reset allows a retry.
+class Checker {
+public:
+    Checker();
+    ~Checker() noexcept;
+    Checker(const Checker&) = delete;
+    Checker& operator=(const Checker&) = delete;
+    Checker(Checker&&) = delete;
+    Checker& operator=(Checker&&) = delete;
+
+    void StartCheck(Channel ch, const std::string& currentVersion, const std::string& currentCommit);
+    void Reset() noexcept;
+    Status GetStatus() const;
+    void Stop() noexcept;
+
+private:
+    std::shared_ptr<SharedState> state_;
+};
+
 bool OpenReleaseUrl(const std::string& url);
 
 } // namespace update_checker

@@ -8,10 +8,27 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
-#include <mutex>
-#include <thread>
+#include <optional>
+#include <type_traits>
+#include <utility>
 
 namespace update_checker {
+
+struct SharedState {
+    struct Request {
+        Channel channel = Channel::Release;
+        std::string version;
+        std::string commit;
+    };
+
+    SRWLOCK mutex = SRWLOCK_INIT;
+    Status status;
+    bool active = false; // One queued/running callback drains pending requests.
+    bool stopped = false;
+    std::optional<Request> pending;
+    std::atomic<bool> cancelled{false};
+};
+
 namespace {
 
 const wchar_t* const kApiHost = L"api.github.com";
@@ -22,14 +39,33 @@ const char* const kAllowedPrefix = "https://github.com/Miraboreasyu/Better-IN-Q/
 constexpr std::size_t kMaxJsonBytes = 2u << 20;
 constexpr DWORD kTimeoutMs = 5000;
 
-std::mutex g_mx;
-Status g_status;
-std::thread g_worker;
-std::atomic<bool> g_stop{false};
-std::mutex g_handleMx;
-HINTERNET g_reqHandle = nullptr;
-HINTERNET g_connHandle = nullptr;
-HINTERNET g_sessHandle = nullptr;
+static_assert(std::is_nothrow_move_constructible<SharedState::Request>::value);
+static_assert(std::is_nothrow_move_assignable<SharedState::Request>::value);
+static_assert(std::is_nothrow_default_constructible<Status>::value);
+static_assert(std::is_nothrow_move_assignable<Status>::value);
+
+class StateLock {
+public:
+    explicit StateLock(SRWLOCK& mutex) noexcept : mutex_(mutex) { ::AcquireSRWLockExclusive(&mutex_); }
+    ~StateLock() noexcept { ::ReleaseSRWLockExclusive(&mutex_); }
+    StateLock(const StateLock&) = delete;
+    StateLock& operator=(const StateLock&) = delete;
+
+private:
+    SRWLOCK& mutex_;
+};
+
+class HttpHandle {
+public:
+    explicit HttpHandle(HINTERNET handle) noexcept : handle_(handle) {}
+    ~HttpHandle() noexcept { if (handle_) ::WinHttpCloseHandle(handle_); }
+    HttpHandle(const HttpHandle&) = delete;
+    HttpHandle& operator=(const HttpHandle&) = delete;
+    operator HINTERNET() const noexcept { return handle_; }
+
+private:
+    HINTERNET handle_;
+};
 
 // Minimal read-only JSON parser tailored to GitHub Releases API responses.
 struct Json {
@@ -146,66 +182,41 @@ bool IsHexString(const std::string& s)
     return true;
 }
 
-void CloseActiveHandles()
-{
-    HINTERNET req = nullptr, conn = nullptr, sess = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_handleMx);
-        req = g_reqHandle; g_reqHandle = nullptr;
-        conn = g_connHandle; g_connHandle = nullptr;
-        sess = g_sessHandle; g_sessHandle = nullptr;
-    }
-    if (req) ::WinHttpCloseHandle(req);
-    if (conn) ::WinHttpCloseHandle(conn);
-    if (sess) ::WinHttpCloseHandle(sess);
-}
-
-bool FetchReleasesJson(Channel ch, std::string& outBody, int& outHttp, std::string& outErr)
+bool FetchReleasesJson(Channel ch, const std::atomic<bool>& cancelled,
+                       std::string& outBody, int& outHttp, std::string& outErr)
 {
     outBody.clear();
     outHttp = 0;
     outErr.clear();
+    auto isCancelled = [&]() noexcept { return cancelled.load(std::memory_order_acquire); };
 
-    HINTERNET sess = ::WinHttpOpen(L"Better-IN-Q-UpdateChecker/1.0",
-                                   WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                   WINHTTP_NO_PROXY_NAME,
-                                   WINHTTP_NO_PROXY_BYPASS, 0);
+    if (isCancelled()) return false;
+    HttpHandle sess(::WinHttpOpen(L"Better-IN-Q-UpdateChecker/1.0",
+                                  WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                  WINHTTP_NO_PROXY_NAME,
+                                  WINHTTP_NO_PROXY_BYPASS, 0));
+    if (isCancelled()) return false;
     if (!sess) { outErr = "WinHttpOpen failed"; return false; }
     ::WinHttpSetTimeouts(sess, kTimeoutMs, kTimeoutMs, kTimeoutMs, kTimeoutMs);
+    if (isCancelled()) return false;
 
-    HINTERNET conn = ::WinHttpConnect(sess, kApiHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!conn) {
-        ::WinHttpCloseHandle(sess);
-        outErr = "WinHttpConnect failed";
-        return false;
-    }
-    HINTERNET req = ::WinHttpOpenRequest(conn, L"GET", ApiPathForChannel(ch), nullptr,
-                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                         WINHTTP_FLAG_SECURE);
-    if (!req) {
-        ::WinHttpCloseHandle(conn);
-        ::WinHttpCloseHandle(sess);
-        outErr = "WinHttpOpenRequest failed";
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_handleMx);
-        if (g_stop.load(std::memory_order_acquire)) {
-            ::WinHttpCloseHandle(req);
-            ::WinHttpCloseHandle(conn);
-            ::WinHttpCloseHandle(sess);
-            outErr = "cancelled";
-            return false;
-        }
-        g_sessHandle = sess;
-        g_connHandle = conn;
-        g_reqHandle = req;
-    }
+    HttpHandle conn(::WinHttpConnect(sess, kApiHost, INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (isCancelled()) return false;
+    if (!conn) { outErr = "WinHttpConnect failed"; return false; }
+    HttpHandle req(::WinHttpOpenRequest(conn, L"GET", ApiPathForChannel(ch), nullptr,
+                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       WINHTTP_FLAG_SECURE));
+    if (isCancelled()) return false;
+    if (!req) { outErr = "WinHttpOpenRequest failed"; return false; }
 
     const wchar_t* headers = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
     BOOL ok = ::WinHttpSendRequest(req, headers, static_cast<DWORD>(-1L),
-                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-              ::WinHttpReceiveResponse(req, nullptr);
+                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (isCancelled()) return false;
+    if (ok) {
+        ok = ::WinHttpReceiveResponse(req, nullptr);
+        if (isCancelled()) return false;
+    }
     if (ok) {
         DWORD status = 0, statusSize = sizeof(status);
         if (::WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -213,29 +224,85 @@ bool FetchReleasesJson(Channel ch, std::string& outBody, int& outHttp, std::stri
                                   WINHTTP_NO_HEADER_INDEX)) {
             outHttp = static_cast<int>(status);
         }
+        if (isCancelled()) return false;
         if (outHttp == 200) {
             for (;;) {
-                if (g_stop.load(std::memory_order_acquire)) { ok = FALSE; outErr = "cancelled"; break; }
+                if (isCancelled()) return false;
                 DWORD avail = 0;
-                if (!::WinHttpQueryDataAvailable(req, &avail)) { ok = FALSE; outErr = "read failed"; break; }
+                ok = ::WinHttpQueryDataAvailable(req, &avail);
+                if (isCancelled()) return false;
+                if (!ok) { outErr = "read failed"; break; }
                 if (avail == 0) break;
                 if (outBody.size() + avail > kMaxJsonBytes) { ok = FALSE; outErr = "response too large"; break; }
                 const std::size_t old = outBody.size();
                 outBody.resize(old + avail);
                 DWORD read = 0;
-                if (!::WinHttpReadData(req, &outBody[old], avail, &read)) { ok = FALSE; outErr = "read failed"; break; }
+                if (isCancelled()) return false;
+                ok = ::WinHttpReadData(req, &outBody[old], avail, &read);
+                if (isCancelled()) return false;
+                if (!ok) { outErr = "read failed"; break; }
                 outBody.resize(old + read);
             }
         } else {
             ok = FALSE;
             outErr = outHttp ? ("HTTP " + std::to_string(outHttp)) : "no status";
         }
-    } else if (outErr.empty()) {
+    } else {
         outErr = "network error";
     }
 
-    CloseActiveHandles();
-    return ok != FALSE;
+    return !isCancelled() && ok != FALSE;
+}
+
+struct CallbackContext {
+    std::shared_ptr<SharedState> state;
+    HMODULE module = nullptr;
+};
+
+void CALLBACK CheckCallback(PTP_CALLBACK_INSTANCE instance, void* parameter) noexcept
+{
+    std::unique_ptr<CallbackContext> context(static_cast<CallbackContext*>(parameter));
+    ::FreeLibraryWhenCallbackReturns(instance, context->module);
+    const auto state = std::move(context->state);
+    context.reset();
+    for (;;) {
+        try {
+            SharedState::Request request;
+            {
+                StateLock lock(state->mutex);
+                if (!state->pending) {
+                    state->active = false;
+                    return;
+                }
+                request = std::move(*state->pending);
+                state->pending.reset();
+                // Only the consumer may clear this bit. A retry queued by
+                // StartCheck must not make a cancelled result publishable again.
+                state->cancelled.store(false, std::memory_order_release);
+            }
+            std::string body, err;
+            int http = 0;
+            Status next;
+            if (!FetchReleasesJson(request.channel, state->cancelled, body, http, err)) {
+                next.state = State::Failed;
+                next.channel = request.channel;
+                next.error = std::move(err);
+            } else {
+                if (state->cancelled.load(std::memory_order_acquire)) continue;
+                next = Evaluate(body, request.channel, request.version, request.commit);
+            }
+            next.httpCode = http;
+            StateLock lock(state->mutex);
+            if (!state->stopped && !state->cancelled.load(std::memory_order_acquire))
+                state->status = std::move(next);
+        } catch (...) {
+            StateLock lock(state->mutex);
+            if (!state->stopped && !state->cancelled.load(std::memory_order_acquire)) {
+                state->status.state = State::Failed;
+                state->status.error.clear();
+            }
+        }
+    }
 }
 
 } // namespace
@@ -433,64 +500,88 @@ Status Evaluate(const std::string& json, Channel ch,
     return st;
 }
 
-void StartCheck(Channel ch, const std::string& currentVersion, const std::string& currentCommit)
+Checker::Checker() : state_(std::make_shared<SharedState>()) {}
+
+Checker::~Checker() noexcept
 {
-    {
-        std::lock_guard<std::mutex> lk(g_mx);
-        if (g_status.state == State::Checking) return;
-        if (g_worker.joinable()) g_worker.join();
-        g_stop.store(false, std::memory_order_release);
-        g_status = {};
-        g_status.state = State::Checking;
-        g_status.channel = ch;
-    }
-    g_worker = std::thread([ch, currentVersion, currentCommit]() {
-        std::string body, err;
-        int http = 0;
-        Status next;
-        if (!FetchReleasesJson(ch, body, http, err)) {
-            next.state = State::Failed;
-            next.channel = ch;
-            next.httpCode = http;
-            next.error = err;
-        } else {
-            next = Evaluate(body, ch, currentVersion, currentCommit);
-            next.httpCode = http;
+    Stop();
+}
+
+void Checker::StartCheck(Channel ch, const std::string& currentVersion, const std::string& currentCommit)
+{
+    try {
+        SharedState::Request request{ch, currentVersion, currentCommit};
+        StateLock lock(state_->mutex);
+        if (state_->stopped || state_->status.Busy()) return;
+        state_->status = {};
+        state_->status.state = State::Checking;
+        state_->status.channel = ch;
+        state_->pending.emplace(std::move(request));
+        if (state_->active) return;
+        state_->active = true;
+    } catch (...) {
+        StateLock lock(state_->mutex);
+        if (!state_->stopped && !state_->status.Busy()) {
+            state_->status = {};
+            state_->status.state = State::Failed;
+            state_->status.channel = ch;
         }
-        if (g_stop.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> lk(g_mx);
-        g_status = std::move(next);
-    });
-}
-
-Status GetStatus()
-{
-    std::lock_guard<std::mutex> lk(g_mx);
-    return g_status;
-}
-
-void Reset()
-{
-    bool busy = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mx);
-        busy = (g_status.state == State::Checking);
+        return;
     }
-    if (busy) Stop();
-    std::lock_guard<std::mutex> lk(g_mx);
-    g_status = {};
+    auto rollback = [&]() noexcept {
+        StateLock lock(state_->mutex);
+        state_->active = false;
+        state_->pending.reset();
+        if (!state_->stopped && state_->status.Busy()) {
+            state_->status.state = State::Failed;
+            state_->status.error.clear();
+        }
+    };
+    std::unique_ptr<CallbackContext> context;
+    try {
+        context = std::make_unique<CallbackContext>();
+        context->state = state_;
+    } catch (...) {
+        rollback();
+        return;
+    }
+    // Keep the DLL loaded even while the callback is still queued. On success
+    // the pool releases this reference after all callback locals are gone.
+    HMODULE module = nullptr;
+    if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                             reinterpret_cast<LPCWSTR>(&CheckCallback), &module)) {
+        rollback();
+        return;
+    }
+    context->module = module;
+    CallbackContext* submitted = context.release();
+    if (::TrySubmitThreadpoolCallback(CheckCallback, submitted, nullptr)) return;
+    delete submitted; // Failed submission never transfers ownership.
+    rollback();
+    ::FreeLibrary(module);
 }
 
-void Stop()
+Status Checker::GetStatus() const
 {
-    g_stop.store(true, std::memory_order_release);
-    CloseActiveHandles();
-    std::thread toJoin;
-    {
-        std::lock_guard<std::mutex> lk(g_mx);
-        if (g_worker.joinable()) toJoin = std::move(g_worker);
-    }
-    if (toJoin.joinable()) toJoin.join();
+    StateLock lock(state_->mutex);
+    return state_->status;
+}
+
+void Checker::Reset() noexcept
+{
+    StateLock lock(state_->mutex);
+    state_->cancelled.store(true, std::memory_order_release);
+    state_->pending.reset();
+    state_->status = {};
+}
+
+void Checker::Stop() noexcept
+{
+    StateLock lock(state_->mutex);
+    state_->stopped = true;
+    state_->cancelled.store(true, std::memory_order_release);
+    state_->pending.reset();
+    state_->status = {};
 }
 
 bool OpenReleaseUrl(const std::string& url)

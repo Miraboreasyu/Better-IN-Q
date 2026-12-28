@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "api.h"
@@ -378,11 +379,12 @@ DWORD WINAPI Worker(LPVOID)
                        "Better-IN-Q: the restart hook did not install, see BetterINQ.log",
                        "Better-IN-Q：再開機能を組み込めませんでした。BetterINQ.log を見てください"));
 
+    update_checker::Checker updates;
     bool updateStartupStarted = false;
     bool updateNotified = false;
     if (g_cfg.checkUpdateOnStart) {
         updateStartupStarted = true;
-        update_checker::StartCheck(update_checker::ParseChannel(g_cfg.updateChannel), kVersion, kBuildCommit);
+        updates.StartCheck(update_checker::ParseChannel(g_cfg.updateChannel), kVersion, kBuildCommit);
     }
 
     // dinfilter 默认不自己建设备（会让进程多一路 DirectInput，键盘鼠标整体变钝）；
@@ -410,7 +412,7 @@ DWORD WINAPI Worker(LPVOID)
             // 窗口没了说明游戏正在收尾：趁 D3D 设备还活着，自己先把手上的引用和
             // ImGui 后端放掉，别让游戏的析构去等我们，也别拖到 DLL_PROCESS_DETACH 那一刻。
             Log("worker: 游戏窗口已经销毁，提前收尾");
-            update_checker::Stop();
+            updates.Stop();
             g_exiting = true;      // 异常处理器从此闭嘴：退出路径上任何文件 IO 都可能把别人等死
             if (vehHandle) { ::RemoveVectoredExceptionHandler(vehHandle); vehHandle = nullptr; }
             // 线程栈诊断先挂上：万一我们自己的收尾卡住，4 秒 / 8.5 秒的对比 dump 在 ForceQuit（10 秒）前完成
@@ -549,19 +551,19 @@ DWORD WINAPI Worker(LPVOID)
                 m.reqResetUpdate = false;
                 updateStartupStarted = false;
                 updateNotified = false;
-                update_checker::Reset();
+                updates.Reset();
             }
             if (m.reqCheckUpdate) {
                 m.reqCheckUpdate = false;
                 updateNotified = false;
-                update_checker::StartCheck(update_checker::ParseChannel(g_cfg.updateChannel), kVersion, kBuildCommit);
+                updates.StartCheck(update_checker::ParseChannel(g_cfg.updateChannel), kVersion, kBuildCommit);
             }
             if (m.reqOpenUpdateUrl) {
                 m.reqOpenUpdateUrl = false;
                 if (!m.updateUrl.empty()) update_checker::OpenReleaseUrl(m.updateUrl);
             }
             {
-                const auto us = update_checker::GetStatus();
+                const auto us = updates.GetStatus();
                 m.updateState = static_cast<int>(us.state);
                 m.updateLatest = us.latestVersion;
                 m.updateUrl = us.latestUrl;
@@ -1138,7 +1140,7 @@ DWORD WINAPI Worker(LPVOID)
         FlushChat();
         ::Sleep(16);
     }
-    update_checker::Stop();
+    updates.Stop();
     return 0;
 }
 
